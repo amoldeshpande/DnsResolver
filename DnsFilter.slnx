@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="DnsBaseline/DnsBaseline.csproj" />
+  <Project Path="DnsResolver/DnsResolver.csproj" />
+</Solution>

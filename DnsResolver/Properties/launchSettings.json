@@ -1,0 +1,13 @@
+{
+  "profiles": {
+    "DnsResolver": {
+      "commandName": "Project",
+      "commandLineArgs": "--serve",
+      "launchBrowser": true,
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development"
+      },
+      "applicationUrl": "https://localhost:53138;http://localhost:53139"
+    }
+  }
+}

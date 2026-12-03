@@ -1,0 +1,11 @@
+The bundled ServiceCatalog.tsv contains the service IDs, display names and DNS
+rules from AdGuard Home v1.0.0 (AdGuard Software Ltd.). Icons and groups are
+omitted. The rules originate in the AdGuard HostlistsRegistry catalog.
+
+Pinned source:
+https://github.com/AdguardTeam/AdGuardHome/blob/v1.0.0/internal/filtering/servicelist.go
+
+Upstream catalog:
+https://github.com/AdguardTeam/HostlistsRegistry
+
+The catalog data is distributed under GPL-3.0. See ServiceCatalog.LICENSE.txt.

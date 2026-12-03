@@ -1,0 +1,5 @@
+\Images\
+\reports\
+.zip
+.nettrace
+.diagsession
