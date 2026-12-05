@@ -10,6 +10,13 @@ internal partial class DiskJson : JsonSerializerContext;
 [JsonSerializable(typeof(ServiceState.Edit))]
 [JsonSerializable(typeof(ServiceApp.SetupStatus))]
 [JsonSerializable(typeof(ServiceApp.ConfigStatus))]
+[JsonSerializable(typeof(ServiceApp.FilteringPause))]
 [JsonSerializable(typeof(ServiceApp.QueryStatus))]
+[JsonSerializable(typeof(LocalRewrites.Change))]
+[JsonSerializable(typeof(LocalRewrites.Entry[]))]
+[JsonSerializable(typeof(FilterLists.ListChange))]
+[JsonSerializable(typeof(FilterLists.RefreshSchedule))]
+[JsonSerializable(typeof(DomainCheck.Request), TypeInfoPropertyName = "DomainCheckRequest")]
+[JsonSerializable(typeof(DomainCheck.Result), TypeInfoPropertyName = "DomainCheckResult")]
 [JsonSerializable(typeof(string))]
 internal partial class AdminJson : JsonSerializerContext;

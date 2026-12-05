@@ -2,17 +2,19 @@ using System.Text.RegularExpressions;
 
 internal sealed class ServiceDomains
 {
-    private sealed record Pattern(Regex Regex, HashSet<string> Exceptions);
+    private sealed record Pattern(Regex Regex, HashSet<string> Exceptions, RuleOrigin Origin);
 
-    private readonly HashSet<string> suffixes = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> exact = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, RuleOrigin> suffixes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, RuleOrigin> exact = new(StringComparer.OrdinalIgnoreCase);
     private readonly Pattern[] patterns;
 
     public ServiceDomains(string[] services)
     {
         var special = new List<Pattern>();
-        foreach (string rule in services.SelectMany(ServiceCatalog.GetRules).Distinct(StringComparer.Ordinal))
+        foreach ((string service, string rule) in services.SelectMany(static service =>
+            ServiceCatalog.GetRules(service).Select(rule => (Service: service, Rule: rule))).DistinctBy(static item => item.Rule))
         {
+            RuleOrigin origin = RuleOrigin.Create(rule, "Blocked service: " + service);
             string[] parts = rule.Split('$', 2);
             string mask = parts[0];
             var exceptions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -33,7 +35,7 @@ internal sealed class ServiceDomains
             if (startAnchor && body.EndsWith('^') && exceptions.Count == 0 &&
                 body.AsSpan(0, body.Length - 1).IndexOfAnyExcept("abcdefghijklmnopqrstuvwxyz0123456789.-") < 0)
             {
-                (domainAnchor ? suffixes : exact).Add(body[..^1]);
+                (domainAnchor ? suffixes : exact).TryAdd(body[..^1], origin);
                 continue;
             }
 
@@ -43,20 +45,23 @@ internal sealed class ServiceDomains
                     Regex.Escape(body).Replace(@"\*", ".*", StringComparison.Ordinal)
                         .Replace(@"\^", @"(?:[^ a-z0-9.%_-]|\z)", StringComparison.Ordinal);
             special.Add(new Pattern(new Regex(expression,
-                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking), exceptions));
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking), exceptions, origin));
         }
         patterns = special.ToArray();
     }
 
-    public bool Matches(ReadOnlySpan<char> name)
+    public bool Matches(ReadOnlySpan<char> name, out RuleOrigin? origin)
     {
-        if (exact.Count != 0 && exact.GetAlternateLookup<ReadOnlySpan<char>>().Contains(name) ||
-            DomainFilter.MatchesSuffix(suffixes, name))
+        if (exact.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(name, out origin) ||
+            DomainFilter.FindSuffix(suffixes, name, out origin))
             return true;
 
         foreach (Pattern pattern in patterns)
             if (pattern.Regex.IsMatch(name) && !DomainFilter.MatchesSuffix(pattern.Exceptions, name))
+            {
+                origin = pattern.Origin;
                 return true;
+            }
 
         return false;
     }

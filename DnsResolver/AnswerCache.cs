@@ -13,8 +13,9 @@ internal sealed class AnswerCache
     private readonly Entry?[] entries = new Entry[16384];
 
     public int Read(ReadOnlySpan<byte> request, Span<byte> response, int questionEnd,
-        DomainFilter filter, long generation, bool skipFilter, ClientIdentity client)
+        DomainFilter filter, long generation, bool skipFilter, ClientIdentity client, bool capture, out QueryReason? reason)
     {
+        reason = null;
         ReadOnlySpan<byte> key = request[2..];
         long now = Environment.TickCount64;
         int start = Bucket(key);
@@ -36,7 +37,7 @@ internal sealed class AnswerCache
                 if (filter.HasClientRules)
                 {
                     // Cached wire data is shared, but the client-specific verdict is not.
-                    if (ResponseFilter.Blocks(filter, entry.Reply, questionEnd, client))
+                    if (ResponseFilter.Blocks(filter, entry.Reply, questionEnd, client, capture, out reason))
                         return -1;
                 }
                 else
@@ -44,11 +45,16 @@ internal sealed class AnswerCache
                     long verdict = Volatile.Read(ref entry.Inspected);
                     if ((verdict & ~1L) != generation)
                     {
-                        verdict = generation | (ResponseFilter.Blocks(filter, entry.Reply, questionEnd, client) ? 1L : 0L);
+                        bool blocked = ResponseFilter.Blocks(filter, entry.Reply, questionEnd, client, capture, out reason);
+                        verdict = generation | (blocked ? 1L : 0L);
                         Volatile.Write(ref entry.Inspected, verdict);
                     }
                     if ((verdict & 1L) != 0)
+                    {
+                        if (capture && reason is null)
+                            ResponseFilter.Blocks(filter, entry.Reply, questionEnd, client, true, out reason);
                         return -1;
+                    }
                 }
             }
 

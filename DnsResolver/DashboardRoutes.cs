@@ -1,0 +1,202 @@
+using System.Globalization;
+using System.Net;
+
+internal static class DashboardRoutes
+{
+    private const string Overview = "/dashboard/overview";
+
+    public static void Map(WebApplication app, ServiceState state, RecentQueries recent)
+    {
+        using Stream resource = typeof(DashboardRoutes).Assembly.GetManifestResourceStream("Dashboard.css")!;
+        using var reader = new StreamReader(resource);
+        string css = reader.ReadToEnd();
+        app.MapGet("/dashboard.css", () => Results.Text(css, "text/css; charset=utf-8"));
+        app.MapGet("/", (HttpContext context) => ServiceApp.Valid(context, state)
+            ? Results.Redirect(Overview) : Html(Dashboard.Login(state.NeedsSetup, null), 200));
+        app.MapGet("/dashboard/filtering/log", (HttpContext context) => ServiceApp.Valid(context, state)
+            ? Html(Dashboard.Log(state.ReadListErrorLog()), 200) : Results.Redirect("/"));
+        app.MapGet("/dashboard/{page}", (HttpContext context, string page) =>
+        {
+            if (!Dashboard.HasPage(page))
+                return Results.NotFound();
+            if (!ServiceApp.Valid(context, state))
+                return Results.Redirect("/");
+            string? notice = context.Request.Query["status"].ToString() switch
+            {
+                "queued" => "Update queued. Reload this page to see the applied result.",
+                "saved" => "Changes saved.",
+                _ => null
+            };
+            string? editor = context.Request.Query.TryGetValue("edit", out var edit) ? edit.ToString() : null;
+            return Html(Dashboard.Page(page, state, recent, notice, false, null, null, editor), 200);
+        });
+        app.MapGet("/dashboard/{page}/activity", (HttpContext context, string page) =>
+        {
+            if (!ServiceApp.Valid(context, state))
+                return Results.Unauthorized();
+            return page is "overview" or "queries" ? Html(Dashboard.ActivityContent(page, state, recent), 200) : Results.NotFound();
+        });
+        app.MapPost("/dashboard/sign-in", async (HttpContext context) =>
+        {
+            IFormCollection form = await context.Request.ReadFormAsync(context.RequestAborted);
+            string? token = state.SignIn(form["code"], form["password"], form["initialize"] == "1");
+            if (token is null)
+                return Html(Dashboard.Login(state.NeedsSetup, "Sign-in failed. Check the password and setup code."), 401);
+            ServiceApp.SetSession(context, token);
+            return Results.Redirect(Overview);
+        }).RequireRateLimiting("signin");
+        app.MapPost("/dashboard/sign-out", (HttpContext context) =>
+        {
+            state.Authorize(context.Request.Cookies[ServiceApp.Cookie], true);
+            context.Response.Cookies.Delete(ServiceApp.Cookie);
+            return Results.Redirect("/");
+        });
+        app.MapPost("/dashboard/{page}/{action}", async (HttpContext context, string page, string action) =>
+        {
+            if (!Dashboard.HasPage(page))
+                return Results.NotFound();
+            if (!ServiceApp.Valid(context, state))
+                return Results.Redirect("/");
+            IFormCollection form = await context.Request.ReadFormAsync(context.RequestAborted);
+            DomainCheck.Request? probe = null;
+            try
+            {
+                bool queued;
+                switch (page, action)
+                {
+                    case ("overview", "check"):
+                        if (!ushort.TryParse(form["type"], out ushort type) || type == 0)
+                            throw new ArgumentException("Select a DNS record type.");
+                        probe = new DomainCheck.Request(form["domain"].ToString(), form["client"].ToString(), type);
+                        var result = DomainCheck.Run(state.Resolver, probe, context.Connection.RemoteIpAddress ?? IPAddress.Loopback, recent);
+                        return Html(Dashboard.Page(page, state, recent, null, false, result, probe, null), 200);
+                    case ("overview", "pause"):
+                        if (!int.TryParse(form["seconds"], out int seconds) || seconds is < 0 or > 300)
+                            throw new ArgumentException("Use a pause of up to 300 seconds.");
+                        state.Resolver.SetFilteringPause(seconds);
+                        return Results.Redirect(Overview);
+                    case ("filtering", "schedule"):
+                        if (!int.TryParse(form["hours"], out int hours) || hours is < 0 or > 168)
+                            throw new ArgumentException("Enter a refresh interval from 0 to 168 hours.");
+                        state.SetListRefreshHours(hours);
+                        return Redirect(page, "saved");
+                    case ("filtering", "list"):
+                        Guid.TryParse(form["id"], out Guid id);
+                        queued = state.ScheduleListChange(new FilterLists.ListChange(form["operation"].ToString(), id,
+                            form["url"].ToString(), form["kind"] == "allow"));
+                        break;
+                    case ("filtering", "rewrite"):
+                        string oldHost = form["previous-host"].ToString();
+                        var before = oldHost.Length == 0 ? null : new LocalRewrites.Entry(oldHost, form["previous-destination"].ToString());
+                        var after = form["operation"] == "delete" ? null :
+                            new LocalRewrites.Entry(form["hostname"].ToString(), form["destination"].ToString());
+                        if (!state.ChangeRewrite(new LocalRewrites.Change(before, after)))
+                            throw new ArgumentException("This rewrite changed. Reload the dashboard and try again.");
+                        return Redirect(page, "saved");
+                    case ("filtering", "rules"):
+                        string rules = form["rules"].ToString();
+                        queued = state.ScheduleDashboardChange(edit => edit with { CustomRules = rules });
+                        break;
+                    case ("clients", "save"):
+                        queued = SaveClient(state, form);
+                        break;
+                    case ("settings", "save"):
+                        queued = SaveSettings(state, form);
+                        break;
+                    default:
+                        return Results.NotFound();
+                }
+                return queued ? Redirect(page, "queued") :
+                    Html(Dashboard.Page(page, state, recent, "An update is already queued. Try again shortly.", true, null, null, null), 409);
+            }
+            catch (ArgumentException error)
+            {
+                string? editor = page == "clients" ? form["previous-name"].ToString() : null;
+                return Html(Dashboard.Page(page, state, recent, error.Message, true, null, probe, editor), 400);
+            }
+        });
+    }
+
+    private static bool SaveClient(ServiceState state, IFormCollection form)
+    {
+        string previous = form["previous-name"].ToString();
+        bool remove = form["operation"] == "remove";
+        ClientRegistration? replacement = null;
+        if (!remove)
+        {
+            string serviceMode = form["service-mode"].ToString();
+            ServicePolicy? policy = serviceMode == "custom" ? ReadServicePolicy(form) : null;
+            if (serviceMode == "custom" && policy is null)
+                throw new ArgumentException("Select a blocked service or switch service blocking off.");
+            replacement = new ClientRegistration(form["name"].ToString().Trim(),
+                form["addresses"].ToString().Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries),
+                Values(form, "tag"), serviceMode == "inherit", policy, form["rules-mode"] == "bypass",
+                form["safe-mode"] == "custom" ? Values(form, "provider") : null);
+        }
+
+        return state.ScheduleDashboardChange(edit =>
+        {
+            var all = new List<ClientRegistration>(edit.Clients ?? []);
+            int index = all.FindIndex(client => client.Name == previous);
+            if (index < 0 && (remove || previous.Length != 0))
+                throw new ArgumentException("This client changed. Reload the dashboard and try again.");
+            if (remove)
+                all.RemoveAt(index);
+            else if (index >= 0)
+                all[index] = replacement!;
+            else
+                all.Add(replacement!);
+            return edit with { Clients = all.ToArray() };
+        });
+    }
+
+    private static bool SaveSettings(ServiceState state, IFormCollection form)
+    {
+        if (!uint.TryParse(form["ttl"], out uint ttl))
+            throw new ArgumentException("Enter a valid TTL in seconds.");
+        string upstream = form["upstream"].ToString().Trim();
+        var blocking = new BlockingResponse.BlockingSettings(form["mode"].ToString(), ttl,
+            form["ipv4"].ToString().Trim(), form["ipv6"].ToString().Trim());
+        ServicePolicy? services = ReadServicePolicy(form);
+        string[] providers = Values(form, "provider");
+        return state.ScheduleDashboardChange(edit => edit with { Upstream = upstream, Blocking = blocking,
+            GlobalServicePolicy = services, SafeSearchProviders = providers });
+    }
+
+    private static ServicePolicy? ReadServicePolicy(IFormCollection form)
+    {
+        string[] services = Values(form, "service");
+        if (services.Length == 0)
+            return null;
+        var pauses = new List<ServicePause>();
+        for (int day = 0; day < 7; day++)
+        {
+            string value = form[$"pause-{day}"].ToString().Trim();
+            if (value.Length == 0)
+                continue;
+            string[] range = value.Split('-', StringSplitOptions.TrimEntries);
+            if (range.Length != 2 || !TryTime(range[0], out int start) || !TryTime(range[1], out int end) || start >= end)
+                throw new ArgumentException("Enter a valid daily pause as HH:MM-HH:MM.");
+            pauses.Add(new ServicePause(day, start, end));
+        }
+        return new ServicePolicy(services, form["timezone"].ToString().Trim(), pauses.ToArray());
+    }
+
+    private static bool TryTime(string value, out int minutes)
+    {
+        if (value == "24:00")
+        {
+            minutes = 1440;
+            return true;
+        }
+        bool valid = TimeOnly.TryParseExact(value, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out TimeOnly time);
+        minutes = time.Hour * 60 + time.Minute;
+        return valid;
+    }
+
+    private static string[] Values(IFormCollection form, string field) =>
+        form[field].Where(static value => value is not null).Select(static value => value!).ToArray();
+
+    private static IResult Redirect(string page, string status) => Results.Redirect($"/dashboard/{page}?status={status}");
+    private static IResult Html(string markup, int status) => Results.Content(markup, "text/html; charset=utf-8", statusCode: status);
+}

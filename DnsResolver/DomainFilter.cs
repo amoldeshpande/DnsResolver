@@ -6,19 +6,22 @@ using System.Text.RegularExpressions;
 internal sealed class DomainFilter
 {
     internal enum Action { Pass, Allow, Block }
-    private enum Priority { None, Block, Allow, ImportantBlock, ImportantAllow }
+    private enum Priority { None, Hosts, Block, Allow, ImportantBlock, ImportantAllow }
     internal enum Ending { Separator, End, Prefix }
     internal enum Anchor { Domain, Start, Anywhere, Url, Regex }
+    internal readonly record struct Input(string Text, string Source);
     private sealed record ScopedRule(Priority Priority, DnsTypeConstraint? Types, ClientConstraint? Clients,
-        TagConstraint Tags, HashSet<string>? ExcludedDomains);
+        TagConstraint Tags, HashSet<string>? ExcludedDomains, RuleOrigin Origin);
+    private sealed record HostEntries(List<byte[]> Addresses, RuleOrigin Origin);
     private sealed record PatternRule(string Mask, string Literal, Anchor Anchor, Ending Ending, ScopedRule Rule, Regex? Regex);
     private static readonly SearchValues<char> WildcardHostCharacters = SearchValues.Create(
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-%");
-    private readonly HashSet<string> blocked = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> allowed = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> importantBlocked = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> importantAllowed = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> exact = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, RuleOrigin> blocked = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, RuleOrigin> allowed = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, RuleOrigin> importantBlocked = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, RuleOrigin> importantAllowed = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, RuleOrigin> exact = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, HostEntries> hosts = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<ScopedRule>> scoped = new(StringComparer.OrdinalIgnoreCase);
     private readonly PatternRule[] patterns;
     private readonly PatternRule[] patternFallback;
@@ -26,24 +29,29 @@ internal sealed class DomainFilter
     private int scopedCount;
     public RewriteRules Rewrites { get; } = new();
     public NamedClients Clients { get; }
+    internal DomainFilter? Allowlist { get; init; }
 
     public int Unsupported { get; }
     public bool HasAddressBlocks { get; private set; }
-    public bool HasClientRules { get; private set; }
-    public int RuleCount => blocked.Count + allowed.Count + exact.Count +
+    private bool hasClientRules;
+    public bool HasClientRules => hasClientRules || Allowlist?.HasClientRules == true;
+    public int RuleCount => blocked.Count + allowed.Count + exact.Count + hosts.Count +
         importantBlocked.Count + importantAllowed.Count + scopedCount + patterns.Length + Rewrites.Count;
 
     public DomainFilter(string path) : this(File.ReadLines(path), NamedClients.Empty) { }
 
     public DomainFilter(IEnumerable<string> lines, NamedClients clients)
+        : this(lines.Select(static line => new Input(line, "Filter file")), clients) { }
+
+    public DomainFilter(IEnumerable<Input> lines, NamedClients clients)
     {
         Clients = clients;
         int skipped = 0;
-        var suffixRules = new List<SuffixRule>();
+        var suffixRules = new List<(SuffixRule Rule, RuleOrigin Origin)>();
         var disabled = new HashSet<SuffixRule>();
-        foreach (string raw in lines)
+        foreach (Input input in lines)
         {
-            string line = raw.Trim();
+            string line = input.Text.Trim();
             if (line.Length == 0 || line[0] is '!' or '#')
                 continue;
 
@@ -52,25 +60,30 @@ internal sealed class DomainFilter
                 if (badfilter)
                     disabled.Add(suffix with { Types = null, Clients = null, ExcludedDomains = null, Regex = null });
                 else
-                    suffixRules.Add(suffix);
+                    suffixRules.Add((suffix, RuleOrigin.Create(line, input.Source)));
             }
             else if (IsDomain(line) || IsIpv6(line))
             {
-                exact.Add(line);
+                exact.TryAdd(line, RuleOrigin.Create(line, input.Source));
                 HasAddressBlocks |= CouldMatchAddress(line);
             }
-            else if (Rewrites.Add(line))
+            else if (Rewrites.Add(line, input.Source))
                 continue;
             else
             {
                 string[] fields = line.Split('#', 2)[0]
                     .Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
-                if (fields.Length >= 2 && IPAddress.TryParse(fields[0], out _))
+                if (fields.Length >= 2 && IPAddress.TryParse(fields[0], out IPAddress? address))
                 {
+                    byte[] bytes = address.GetAddressBytes();
+                    RuleOrigin origin = RuleOrigin.Create(line, input.Source);
                     foreach (string name in fields.Skip(1))
                         if (IsDomain(name))
                         {
-                            exact.Add(name);
+                            if (!hosts.TryGetValue(name, out HostEntries? entries))
+                                hosts.Add(name, entries = new HostEntries([], origin));
+                            if (!entries.Addresses.Exists(existing => existing.AsSpan().SequenceEqual(bytes)))
+                                entries.Addresses.Add(bytes);
                             HasAddressBlocks |= CouldMatchAddress(name);
                         }
                 }
@@ -81,7 +94,7 @@ internal sealed class DomainFilter
         Rewrites.RemoveDisabled();
         var patternRules = new List<PatternRule>();
         var fallbackRules = new List<PatternRule>();
-        foreach (SuffixRule rule in suffixRules)
+        foreach ((SuffixRule rule, RuleOrigin origin) in suffixRules)
         {
             if (disabled.Contains(rule with { Types = null, Clients = null, ExcludedDomains = null, Regex = null }))
                 continue;
@@ -94,7 +107,7 @@ internal sealed class DomainFilter
                 Priority priority = rule.Exception
                     ? rule.Important ? Priority.ImportantAllow : Priority.Allow
                     : rule.Important ? Priority.ImportantBlock : Priority.Block;
-                var scopedRule = new ScopedRule(priority, rule.Types, rule.Clients, rule.Tags, rule.ExcludedDomains);
+                var scopedRule = new ScopedRule(priority, rule.Types, rule.Clients, rule.Tags, rule.ExcludedDomains, origin);
                 if (patterned)
                 {
                     string literal = rule.Regex is null ? rule.Domain.Split('*').MaxBy(static part => part.Length)! : "";
@@ -118,14 +131,14 @@ internal sealed class DomainFilter
                     rules.Add(scopedRule);
                     scopedCount++;
                 }
-                HasClientRules |= rule.Clients is not null || rule.Tags != default;
+                hasClientRules |= rule.Clients is not null || rule.Tags != default;
             }
             else
             {
-                HashSet<string> target = rule.Exception
+                Dictionary<string, RuleOrigin> target = rule.Exception
                     ? rule.Important ? importantAllowed : allowed
                     : rule.Important ? importantBlocked : blocked;
-                target.Add(rule.Domain);
+                target.TryAdd(rule.Domain, origin);
             }
             if (!rule.Exception && rule.ExcludedDomains is null)
                 HasAddressBlocks |= rule.Regex is not null || (rule.Anchor == Anchor.Anywhere
@@ -142,28 +155,40 @@ internal sealed class DomainFilter
         Console.WriteLine($"Loaded {RuleCount} active rules; skipped {skipped} unsupported lines.");
     }
 
-    public Action Decide(ReadOnlySpan<char> name, ushort type, ClientIdentity client)
+    public bool IsAllowlisted(ReadOnlySpan<char> name, ushort type, ClientIdentity client, out RuleOrigin? origin)
     {
-        Priority result = MatchUntyped(name);
+        origin = null;
+        return Allowlist is { } list && list.Decide(name, type, client, out _, out origin) != Action.Pass;
+    }
+
+    public Action Decide(ReadOnlySpan<char> name, ushort type, ClientIdentity client, out bool hostsMatch,
+        out RuleOrigin? origin)
+    {
+        Priority result = MatchUntyped(name, out origin);
         if (scopedCount != 0 && result != Priority.ImportantAllow)
-            result = MatchScoped(name, type, client, result);
+            result = MatchScoped(name, type, client, result, ref origin);
         if (patterns.Length != 0 && result != Priority.ImportantAllow)
-            result = MatchPatterns(name, type, client, result);
+            result = MatchPatterns(name, type, client, result, ref origin);
+        hostsMatch = result == Priority.Hosts;
         return result switch
         {
             Priority.Allow or Priority.ImportantAllow => Action.Allow,
-            Priority.Block or Priority.ImportantBlock => Action.Block,
+            Priority.Hosts or Priority.Block or Priority.ImportantBlock => Action.Block,
             _ => Action.Pass
         };
     }
 
-    private Priority MatchPatterns(ReadOnlySpan<char> name, ushort type, ClientIdentity client, Priority result)
+    public IReadOnlyList<byte[]> GetHostsAddresses(ReadOnlySpan<char> name) =>
+        hosts.GetAlternateLookup<ReadOnlySpan<char>>()[name].Addresses;
+
+    private Priority MatchPatterns(ReadOnlySpan<char> name, ushort type, ClientIdentity client, Priority result,
+        ref RuleOrigin? origin)
     {
         // A separator inside a wire name can end a match before the last label.
         if (name.ContainsAnyExcept(WildcardHostCharacters))
-            return MatchPatternRules(patterns, name, type, client, result);
+            return MatchPatternRules(patterns, name, type, client, result, ref origin);
 
-        result = MatchPatternRules(patternFallback, name, type, client, result);
+        result = MatchPatternRules(patternFallback, name, type, client, result, ref origin);
         if (patternSuffixes.Count == 0 || result == Priority.ImportantAllow)
             return result;
 
@@ -173,7 +198,7 @@ internal sealed class DomainFilter
         {
             suffix = suffix[(dot + 1)..];
             if (lookup.TryGetValue(suffix, out List<PatternRule>? rules))
-                result = MatchPatternRules(CollectionsMarshal.AsSpan(rules), name, type, client, result);
+                result = MatchPatternRules(CollectionsMarshal.AsSpan(rules), name, type, client, result, ref origin);
             if (result == Priority.ImportantAllow)
                 break;
         }
@@ -181,7 +206,7 @@ internal sealed class DomainFilter
     }
 
     private static Priority MatchPatternRules(ReadOnlySpan<PatternRule> rules, ReadOnlySpan<char> name, ushort type,
-        ClientIdentity client, Priority result)
+        ClientIdentity client, Priority result, ref RuleOrigin? origin)
     {
         foreach (PatternRule pattern in rules)
         {
@@ -195,6 +220,7 @@ internal sealed class DomainFilter
                 IsExcluded(rule.ExcludedDomains, name))
                 continue;
             result = rule.Priority;
+            origin = rule.Origin;
             if (result == Priority.ImportantAllow)
                 break;
         }
@@ -273,19 +299,27 @@ internal sealed class DomainFilter
         }
     }
 
-    private Priority MatchUntyped(ReadOnlySpan<char> name)
+    private Priority MatchUntyped(ReadOnlySpan<char> name, out RuleOrigin? origin)
     {
-        if (MatchesSuffix(importantAllowed, name))
+        if (FindSuffix(importantAllowed, name, out origin))
             return Priority.ImportantAllow;
-        if (MatchesSuffix(importantBlocked, name))
+        if (FindSuffix(importantBlocked, name, out origin))
             return Priority.ImportantBlock;
-        if (MatchesSuffix(allowed, name))
+        if (FindSuffix(allowed, name, out origin))
             return Priority.Allow;
-        return exact.GetAlternateLookup<ReadOnlySpan<char>>().Contains(name) || MatchesSuffix(blocked, name)
-            ? Priority.Block : Priority.None;
+        if (exact.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(name, out origin) ||
+            FindSuffix(blocked, name, out origin))
+            return Priority.Block;
+        if (hosts.Count != 0 && hosts.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(name, out HostEntries? entries))
+        {
+            origin = entries.Origin;
+            return Priority.Hosts;
+        }
+        return Priority.None;
     }
 
-    private Priority MatchScoped(ReadOnlySpan<char> name, ushort type, ClientIdentity client, Priority result)
+    private Priority MatchScoped(ReadOnlySpan<char> name, ushort type, ClientIdentity client, Priority result,
+        ref RuleOrigin? origin)
     {
         ReadOnlySpan<char> originalName = name;
         var lookup = scoped.GetAlternateLookup<ReadOnlySpan<char>>();
@@ -302,6 +336,7 @@ internal sealed class DomainFilter
                         IsExcluded(rule.ExcludedDomains, originalName))
                         continue;
                     result = rule.Priority;
+                    origin = rule.Origin;
                     if (result == Priority.ImportantAllow)
                         return result;
                 }
@@ -456,6 +491,24 @@ internal sealed class DomainFilter
             value = value.ToLowerInvariant();
         result = new HostPattern(value, anchor, ending, regex);
         return true;
+    }
+
+    internal static bool FindSuffix(Dictionary<string, RuleOrigin> rules, ReadOnlySpan<char> name, out RuleOrigin? origin)
+    {
+        origin = null;
+        if (rules.Count == 0)
+            return false;
+
+        var lookup = rules.GetAlternateLookup<ReadOnlySpan<char>>();
+        while (true)
+        {
+            if (lookup.TryGetValue(name, out origin))
+                return true;
+            int dot = name.IndexOf('.');
+            if (dot < 0)
+                return false;
+            name = name[(dot + 1)..];
+        }
     }
 
     internal static bool MatchesSuffix(HashSet<string> rules, ReadOnlySpan<char> name)

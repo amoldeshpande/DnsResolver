@@ -1,14 +1,17 @@
 internal sealed class RecentQueries
 {
-    internal sealed record Query(DateTimeOffset Time, string Domain, string Client, string Decision, string? ClientName);
+    internal sealed record Query(DateTimeOffset Time, string Domain, string Client, string Decision, string? ClientName,
+        QueryReason? Reason, bool DashboardCheck);
 
-    private readonly Query?[] entries = new Query[1000];
+    private readonly Query?[] entries;
     private long next;
     private long dropped;
 
+    public RecentQueries(int capacity) => entries = new Query[capacity];
+
     public long Dropped => Interlocked.Read(ref dropped);
 
-    public void Add(string domain, ClientIdentity client, string decision)
+    public void Add(string domain, ClientIdentity client, string decision, QueryReason? reason)
     {
         if (!Monitor.TryEnter(entries))
         {
@@ -19,12 +22,18 @@ internal sealed class RecentQueries
         try
         {
             entries[(int)(next++ % entries.Length)] =
-                new Query(DateTimeOffset.UtcNow, domain, client.Address.ToString(), decision, client.Name);
+                new Query(DateTimeOffset.UtcNow, domain, client.Address.ToString(), decision, client.Name, reason, false);
         }
         finally
         {
             Monitor.Exit(entries);
         }
+    }
+
+    public void AddDashboardCheck(Query query)
+    {
+        lock (entries)
+            entries[(int)(next++ % entries.Length)] = query;
     }
 
     public Query[] Read()

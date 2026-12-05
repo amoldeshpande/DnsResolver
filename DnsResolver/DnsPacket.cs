@@ -147,4 +147,19 @@ internal static class DnsPacket
         }
         return 0;
     }
+    internal static bool WriteRecord(Span<byte> output, ref int offset, ReadOnlySpan<byte> owner,
+        ushort type, uint ttl, ReadOnlySpan<byte> data)
+    {
+        if (output.Length - offset < owner.Length + 10 + data.Length)
+            return false;
+        owner.CopyTo(output[offset..]);
+        int header = offset + owner.Length;
+        BinaryPrimitives.WriteUInt16BigEndian(output[header..], type);
+        BinaryPrimitives.WriteUInt16BigEndian(output[(header + 2)..], 1);
+        BinaryPrimitives.WriteUInt32BigEndian(output[(header + 4)..], ttl);
+        BinaryPrimitives.WriteUInt16BigEndian(output[(header + 8)..], (ushort)data.Length);
+        data.CopyTo(output[(header + 10)..]);
+        offset = header + 10 + data.Length;
+        return true;
+    }
 }

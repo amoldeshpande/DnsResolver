@@ -4,26 +4,46 @@ using System.Net.Sockets;
 
 internal sealed class Resolver
 {
-    private sealed record Configuration(DomainFilter Filter, IPEndPoint Upstream, AnswerCache Cache, long Generation);
+    private sealed record Configuration(DomainFilter Filter, IPEndPoint Upstream, BlockingResponse Blocking,
+        AnswerCache Cache, long Generation, LocalRewrites? LocalRewrites);
     private Configuration configuration;
     private readonly TimeProvider clock;
+    private long filteringPausedUntil;
+    private static readonly QueryReason PausedReason = new("Network-wide filtering pause", null, null, null);
+    private static readonly QueryReason BypassReason = new("Client bypasses DNS filter rules", null, null, null);
 
-    public Resolver(DomainFilter filter, IPEndPoint upstream) : this(filter, upstream, TimeProvider.System)
+    public int FilteringPauseSeconds
+    {
+        get
+        {
+            long until = Volatile.Read(ref filteringPausedUntil);
+            return until == 0 ? 0 : (int)((Math.Max(0, until - Environment.TickCount64) + 999) / 1000);
+        }
+    }
+
+    public void SetFilteringPause(int seconds) =>
+        Volatile.Write(ref filteringPausedUntil, seconds == 0 ? 0 : Environment.TickCount64 + seconds * 1000L);
+
+    public Resolver(DomainFilter filter, IPEndPoint upstream) : this(filter, upstream, BlockingResponse.Default, TimeProvider.System)
     {
     }
 
-    internal Resolver(DomainFilter filter, IPEndPoint upstream, TimeProvider clock)
+    internal Resolver(DomainFilter filter, IPEndPoint upstream, BlockingResponse blocking, TimeProvider clock)
     {
         this.clock = clock;
-        configuration = new Configuration(filter, upstream, new AnswerCache(), 2);
+        configuration = new Configuration(filter, upstream, blocking, new AnswerCache(), 2, null);
     }
 
-    public void Update(DomainFilter rules, IPEndPoint upstream)
+    public void Update(DomainFilter rules, IPEndPoint upstream, BlockingResponse blocking)
     {
         Configuration previous = Volatile.Read(ref configuration);
-        Volatile.Write(ref configuration, new Configuration(rules, upstream,
-            previous.Upstream.Equals(upstream) ? previous.Cache : new AnswerCache(), previous.Generation + 2));
+        Volatile.Write(ref configuration, new Configuration(rules, upstream, blocking,
+            previous.Upstream.Equals(upstream) ? previous.Cache : new AnswerCache(), previous.Generation + 2,
+            previous.LocalRewrites));
     }
+
+    public void UpdateLocalRewrites(LocalRewrites rewrites) =>
+        Volatile.Write(ref configuration, Volatile.Read(ref configuration) with { LocalRewrites = rewrites });
     public int Resolve(Span<byte> query, Span<byte> response, ref Socket? udp,
         bool localOnly, bool tcp, RecentQueries? log, IPAddress client)
     {
@@ -31,30 +51,32 @@ internal sealed class Resolver
         ClientIdentity identity = active.Filter.Clients.Identify(client);
         int length = TryLocal(active, query, response, identity, out int end, out bool cacheable,
             out string? name, out string decision, out RewriteRules.Record? alias,
-            out bool skipResponseFilter, tcp, log is not null);
+            out bool skipResponseFilter, out QueryReason? reason, tcp, log is not null);
         if (length < 0 && !localOnly)
         {
             bool responseBlocked = false;
             length = alias is null
-                ? Forward(active, query, response, ref udp, tcp, end, cacheable, skipResponseFilter, identity, out responseBlocked)
+                ? Forward(active, query, response, ref udp, tcp, end, cacheable, skipResponseFilter, identity,
+                    log is not null, ref reason, out responseBlocked)
                 : ForwardAlias(active, query, response, ref udp, tcp, end, alias);
             decision = responseBlocked ? "Blocked by upstream answer" :
-                (response[3] & 15) == 2 ? "Failed" : alias is null ? "Forwarded" : "Rewritten";
+                (response[3] & 15) == 2 ? "Failed" : decision == "Cached" ? "Forwarded" : decision;
         }
         if (length > 0 && name is not null)
-            log?.Add(name, identity, decision);
+            log?.Add(name, identity, decision, reason);
         return length;
     }
 
     private int TryLocal(Configuration active, Span<byte> query, Span<byte> response, ClientIdentity client, out int end,
         out bool cacheable, out string? domain, out string decision,
-        out RewriteRules.Record? alias, out bool skipResponseFilter, bool tcp, bool captureName)
+        out RewriteRules.Record? alias, out bool skipResponseFilter, out QueryReason? reason, bool tcp, bool captureName)
     {
         end = 0;
         cacheable = false;
         domain = null;
         alias = null;
         skipResponseFilter = false;
+        reason = null;
         decision = "Invalid";
         if (query.Length < 12 || (query[2] & 0x80) != 0)
             return 0;
@@ -74,59 +96,109 @@ internal sealed class Resolver
             domain = new string(name[..nameLength]);
 
         ushort questionType = DnsPacket.U16(query[(end - 4)..]);
-        List<RewriteRules.Record>? rewrites = active.Filter.Rewrites.Match(name[..nameLength], questionType, client);
-        if (rewrites is not null && DnsPacket.U16(query[(end - 2)..]) == 1)
+        long pauseUntil = Volatile.Read(ref filteringPausedUntil);
+        bool paused = pauseUntil != 0 && pauseUntil > Environment.TickCount64;
+        bool internetClass = DnsPacket.U16(query[(end - 2)..]) == 1;
+        List<RewriteRules.Record>? localRewrites = client.BypassFilterRules || !internetClass
+            ? null : active.LocalRewrites?.Match(name[..nameLength], questionType);
+        RuleOrigin? origin = null;
+        bool allowlisted = localRewrites is null && !paused && !client.BypassFilterRules &&
+            active.Filter.IsAllowlisted(name[..nameLength], questionType, client, out origin);
+        List<RewriteRules.Record>? rewrites = localRewrites ?? (allowlisted || client.BypassFilterRules
+            ? null : active.Filter.Rewrites.Match(name[..nameLength], questionType, client));
+        if (rewrites is not null && internetClass)
         {
             RewriteRules.Record? special = rewrites.Find(static record => record.Type == 5 || record.ResponseCode != 0);
             if (special is null)
             {
                 decision = "Rewritten";
-                return RewriteResponse.Records(query, response, end, rewrites, tcp);
+                if (captureName && (rewrites.Find(record => record.Type == questionType) ?? rewrites[0]).Origin is { } rewriteOrigin)
+                    reason = QueryReason.FromRule(rewriteOrigin);
+                return RewriteResponse.Records(query, response, end, rewrites, active.Blocking.Ttl, tcp);
             }
             if (special.ResponseCode != 0)
             {
                 decision = "Rewritten";
+                if (captureName && special.Origin is { } rewriteOrigin)
+                    reason = QueryReason.FromRule(rewriteOrigin);
                 return Error(query, response, end, special.ResponseCode);
             }
             if (!name[..nameLength].Equals(special.Value, StringComparison.OrdinalIgnoreCase))
             {
+                decision = "Rewritten";
+                if (captureName && special.Origin is { } rewriteOrigin)
+                    reason = QueryReason.FromRule(rewriteOrigin);
                 alias = special;
                 return -1;
             }
         }
 
-        DomainFilter.Action action = active.Filter.Decide(name[..nameLength], questionType, client);
+        bool hostsMatch = false;
+        DomainFilter.Action action = paused || allowlisted ? DomainFilter.Action.Allow :
+            client.BypassFilterRules ? DomainFilter.Action.Pass :
+            active.Filter.Decide(name[..nameLength], questionType, client, out hostsMatch, out origin);
         if (action == DomainFilter.Action.Block)
         {
             decision = "Blocked";
-            return Error(query, response, end, 3);
+            if (captureName && origin is not null)
+                reason = QueryReason.FromRule(origin);
+            return hostsMatch && active.Blocking.UsesHostsAddresses
+                ? active.Blocking.WriteHosts(query, response, end, active.Filter.GetHostsAddresses(name[..nameLength]), tcp)
+                : active.Blocking.Write(query, response, end);
         }
 
         if (action == DomainFilter.Action.Pass && client.Services is { } services &&
-            services.Blocks(name[..nameLength], clock))
+            services.Blocks(name[..nameLength], clock, out RuleOrigin? serviceOrigin))
         {
             decision = "Blocked service";
-            return Error(query, response, end, questionType is 1 or 28 or 65 ? (byte)3 : (byte)0);
+            if (captureName && serviceOrigin is not null)
+                reason = QueryReason.FromRule(serviceOrigin);
+            return active.Blocking.Write(query, response, end);
         }
 
-        skipResponseFilter = action == DomainFilter.Action.Allow;
+        if (action == DomainFilter.Action.Pass && client.SafeSearchProviders != 0 &&
+            internetClass &&
+            SafeSearch.Match(name[..nameLength], questionType, client.SafeSearchProviders) is { } safeAnswer)
+        {
+            decision = "Safe Search";
+            if (captureName)
+                reason = new QueryReason("Safe Search", null,
+                    safeAnswer.Type == 5 || safeAnswer.Type == questionType ? safeAnswer.Value : null, "Safe Search destination");
+            if (safeAnswer.Type == 5)
+            {
+                alias = safeAnswer;
+                return -1;
+            }
+            return safeAnswer.Type == questionType
+                ? RewriteResponse.Address(query, response, end, safeAnswer, active.Blocking.Ttl)
+                : Error(query, response, end, 0);
+        }
+
+        skipResponseFilter = action == DomainFilter.Action.Allow || client.BypassFilterRules;
+        if (captureName)
+            reason = paused ? PausedReason : client.BypassFilterRules ? BypassReason :
+                action == DomainFilter.Action.Allow && origin is not null ? QueryReason.FromRule(origin) : null;
         cacheable = query.Length == end && (query[2] & 0x7e) == 0 &&
             (query[3] & ~0x10) == 0 && DnsPacket.U16(query[6..]) == 0 &&
             DnsPacket.U16(query[8..]) == 0 && DnsPacket.U16(query[10..]) == 0;
+        QueryReason? answerReason = null;
         int length = cacheable
-            ? active.Cache.Read(query, response, end, active.Filter, active.Generation, skipResponseFilter, client)
+            ? active.Cache.Read(query, response, end, active.Filter, active.Generation, skipResponseFilter, client,
+                captureName, out answerReason)
             : 0;
         if (length < 0)
         {
             decision = "Blocked by upstream answer";
-            return Error(query, response, end, 3);
+            reason = answerReason;
+            return active.Blocking.Write(query, response, end);
         }
-        decision = "Cached";
+        decision = action == DomainFilter.Action.Allow && !paused ? "Allowed" : "Cached";
         return length > 0 ? length : -1;
     }
 
     private static int Forward(Configuration active, Span<byte> query, Span<byte> response, ref Socket? udp,
-        bool tcp, int end, bool cacheable, bool skipResponseFilter, ClientIdentity client, out bool responseBlocked)
+        bool tcp, int end, bool cacheable, bool skipResponseFilter, ClientIdentity client, bool capture,
+        ref QueryReason? reason, out bool responseBlocked)
     {
         responseBlocked = false;
         int length = Exchange(active.Upstream, query, response, ref udp, tcp, end);
@@ -134,14 +206,15 @@ internal sealed class Resolver
             return Error(query, response, end, 2);
 
         ReadOnlySpan<byte> reply = response[..length];
-        responseBlocked = !skipResponseFilter && ResponseFilter.Blocks(active.Filter, reply, end, client);
+        if (!skipResponseFilter)
+            responseBlocked = ResponseFilter.Blocks(active.Filter, reply, end, client, capture, out reason);
         if (cacheable && length <= 512)
         {
             long verdict = skipResponseFilter || active.Filter.HasClientRules
                 ? 0 : active.Generation | (responseBlocked ? 1L : 0L);
             active.Cache.Store(query, reply, end, verdict);
         }
-        return responseBlocked ? Error(query, response, end, 3) : length;
+        return responseBlocked ? active.Blocking.Write(query, response, end) : length;
     }
 
     private static int ForwardAlias(Configuration active, ReadOnlySpan<byte> query, Span<byte> response,
@@ -160,7 +233,7 @@ internal sealed class Resolver
             int length = Exchange(active.Upstream, target, upstream, ref udp, tcp, targetEnd);
             return length == 0
                 ? Error(query, response, end, 2)
-                : RewriteResponse.Alias(query, response, end, alias, upstream[..length], targetEnd, tcp);
+                : RewriteResponse.Alias(query, response, end, alias, upstream[..length], targetEnd, active.Blocking.Ttl, tcp);
         }
         finally
         {

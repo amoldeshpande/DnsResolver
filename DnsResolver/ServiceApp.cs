@@ -7,9 +7,12 @@ internal static class ServiceApp
     internal sealed record Settings(string[] DnsAddresses, int DnsPort, int Workers, string AdminAddress);
     internal sealed record Credentials(string? Code, string? Password);
     internal sealed record SetupStatus(bool NeedsSetup);
-    internal sealed record ConfigStatus(ServiceState.Edit Settings, ServiceState.Status Status, string[] SupportedTags, string[] SupportedServices);
+    internal sealed record ConfigStatus(ServiceState.Edit Settings, ServiceState.Status Status, string[] SupportedTags,
+        string[] SupportedServices, int FilteringPauseSeconds, LocalRewrites.Entry[] Rewrites, FilterLists.Row[] Lists,
+        bool ListsBusy, string? ListError, int ListRefreshHours);
+    internal sealed record FilteringPause(int Seconds);
     internal sealed record QueryStatus(RecentQueries.Query[] Queries, long Dropped);
-    private const string Cookie = "dns_session";
+    internal const string Cookie = "dns_session";
 
     public static void Run(string directory, CancellationToken stop, Action ready)
     {
@@ -33,7 +36,7 @@ internal static class ServiceApp
             throw new ArgumentException("Use explicit DNS and administration addresses.");
 
         using var state = new ServiceState(directory, addresses, settings.DnsPort);
-        var recent = new RecentQueries();
+        var recent = new RecentQueries(1000);
         using var dns = new DnsServer(state.Resolver, addresses,
             settings.DnsPort, settings.Workers, recent, true);
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
@@ -71,7 +74,10 @@ internal static class ServiceApp
                     context.Response.StatusCode = 400;
                     return;
                 }
-                if (context.Request.Method == "POST" && context.Request.Headers["X-Dns-Admin"] != "1")
+                bool dashboardForm = context.Request.Path.StartsWithSegments("/dashboard") &&
+                    context.Request.HasFormContentType &&
+                    context.Request.Headers.Origin == $"{context.Request.Scheme}://{context.Request.Host}";
+                if (context.Request.Method == "POST" && context.Request.Headers["X-Dns-Admin"] != "1" && !dashboardForm)
                 {
                     context.Response.StatusCode = 403;
                     return;
@@ -79,7 +85,7 @@ internal static class ServiceApp
                 await next();
             });
             app.UseRateLimiter();
-            app.MapGet("/", () => Results.Content(Dashboard.Page, "text/html; charset=utf-8"));
+            DashboardRoutes.Map(app, state, recent);
             app.MapGet("/api/setup", () => Results.Ok(new SetupStatus(state.NeedsSetup)));
             app.MapPost("/api/setup", (HttpContext context, Credentials request) =>
                 SignIn(context, state, request, true)).RequireRateLimiting("signin");
@@ -93,7 +99,9 @@ internal static class ServiceApp
                 return Results.NoContent();
             });
             app.MapGet("/api/config", (HttpContext context) =>
-                Valid(context, state) ? Results.Ok(new ConfigStatus(state.Settings, state.UpdateStatus, ClientTags.Supported, ServiceCatalog.Supported)) :
+                Valid(context, state) ? Results.Ok(new ConfigStatus(state.Settings, state.UpdateStatus, ClientTags.Supported,
+                    ServiceCatalog.Supported, state.Resolver.FilteringPauseSeconds, state.Rewrites,
+                    state.Lists, state.ListsBusy, state.ListError, state.ListRefreshHours)) :
                     Results.Unauthorized());
             app.MapPost("/api/config", (HttpContext context, ServiceState.Edit edit) =>
             {
@@ -108,9 +116,71 @@ internal static class ServiceApp
                     return Results.BadRequest(error.Message);
                 }
             });
+            app.MapPost("/api/filtering-pause", (HttpContext context, FilteringPause request) =>
+            {
+                if (!Valid(context, state))
+                    return Results.Unauthorized();
+                if (request.Seconds is < 0 or > 300)
+                    return Results.BadRequest("Use 0 to resume filtering or 1 to 300 seconds to pause.");
+                state.Resolver.SetFilteringPause(request.Seconds);
+                return Results.NoContent();
+            });
+            app.MapPost("/api/rewrites", (HttpContext context, LocalRewrites.Change change) =>
+            {
+                if (!Valid(context, state))
+                    return Results.Unauthorized();
+                try
+                {
+                    return state.ChangeRewrite(change)
+                        ? Results.Ok(state.Rewrites)
+                        : Results.Conflict("This rewrite changed. Reload the dashboard and try again.");
+                }
+                catch (ArgumentException error)
+                {
+                    return Results.BadRequest(error.Message);
+                }
+            });
+            app.MapGet("/api/filter-lists/log", (HttpContext context) =>
+                Valid(context, state) ? Results.Text(state.ReadListErrorLog()) : Results.Unauthorized());
+            app.MapPost("/api/filter-lists/schedule", (HttpContext context, FilterLists.RefreshSchedule schedule) =>
+            {
+                if (!Valid(context, state))
+                    return Results.Unauthorized();
+                if (schedule.Hours is < 0 or > 168)
+                    return Results.BadRequest("Use 0 to turn off automatic refresh or enter 1 to 168 hours.");
+                state.SetListRefreshHours(schedule.Hours);
+                return Results.NoContent();
+            });
+            app.MapPost("/api/filter-lists", (HttpContext context, FilterLists.ListChange change) =>
+            {
+                if (!Valid(context, state))
+                    return Results.Unauthorized();
+                try
+                {
+                    return state.ScheduleListChange(change) ? Results.Accepted() : Results.Conflict("An update is already queued.");
+                }
+                catch (ArgumentException error)
+                {
+                    return Results.BadRequest(error.Message);
+                }
+            });
             app.MapGet("/api/queries", (HttpContext context) =>
                 Valid(context, state) ? Results.Ok(new QueryStatus(recent.Read(), recent.Dropped)) :
                     Results.Unauthorized());
+            app.MapPost("/api/domain-check", (HttpContext context, DomainCheck.Request request) =>
+            {
+                if (!Valid(context, state))
+                    return Results.Unauthorized();
+                try
+                {
+                    return Results.Ok(DomainCheck.Run(state.Resolver, request,
+                        context.Connection.RemoteIpAddress ?? IPAddress.Loopback, recent));
+                }
+                catch (ArgumentException error)
+                {
+                    return Results.BadRequest(error.Message);
+                }
+            });
 
             app.StartAsync(stop).GetAwaiter().GetResult();
             ready();
@@ -122,7 +192,7 @@ internal static class ServiceApp
         }
     }
 
-    private static bool Valid(HttpContext context, ServiceState state) =>
+    internal static bool Valid(HttpContext context, ServiceState state) =>
         state.Authorize(context.Request.Cookies[Cookie], false);
 
     private static IResult SignIn(HttpContext context, ServiceState state, Credentials request, bool initialize)
@@ -130,6 +200,12 @@ internal static class ServiceApp
         string? session = state.SignIn(request.Code, request.Password, initialize);
         if (session is null)
             return Results.Unauthorized();
+        SetSession(context, session);
+        return Results.NoContent();
+    }
+
+    internal static void SetSession(HttpContext context, string session)
+    {
         context.Response.Cookies.Append(Cookie, session, new CookieOptions
         {
             HttpOnly = true,
@@ -137,7 +213,6 @@ internal static class ServiceApp
             Path = "/",
             MaxAge = TimeSpan.FromHours(8)
         });
-        return Results.NoContent();
     }
 }
 

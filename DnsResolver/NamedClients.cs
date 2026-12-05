@@ -1,22 +1,26 @@
 using System.Net;
 
 internal sealed record ClientRegistration(string Name, string[] Addresses, string[]? Tags,
-    bool UseGlobalServices, ServicePolicy? ServicePolicy);
+    bool UseGlobalServices, ServicePolicy? ServicePolicy, bool BypassFilterRules, string[]? SafeSearchProviders);
 
-internal readonly record struct ClientIdentity(IPAddress Address, string? Name, uint Tags, ClientServices? Services);
+internal readonly record struct ClientIdentity(IPAddress Address, string? Name, uint Tags,
+    ClientServices? Services, bool BypassFilterRules, int SafeSearchProviders);
 
 internal sealed class NamedClients
 {
-    private readonly record struct RegisteredClient(string Name, uint Tags, ClientServices? Services);
+    private readonly record struct RegisteredClient(string Name, uint Tags, ClientServices? Services,
+        bool BypassFilterRules, int SafeSearchProviders);
     private readonly Dictionary<IPAddress, RegisteredClient> exact = [];
     private readonly KeyValuePair<IPNetwork, RegisteredClient>[] ranges;
     private readonly ClientServices? globalServices;
+    private readonly int globalSafeSearch;
 
-    public static NamedClients Empty { get; } = new([], null);
+    public static NamedClients Empty { get; } = new([], null, null);
 
-    public NamedClients(ClientRegistration[] registrations, ServicePolicy? globalPolicy)
+    public NamedClients(ClientRegistration[] registrations, ServicePolicy? globalPolicy, string[]? safeSearchProviders)
     {
         globalServices = globalPolicy is null ? null : new ClientServices(globalPolicy);
+        globalSafeSearch = SafeSearch.ReadProviders(safeSearchProviders);
         var names = new HashSet<string>(StringComparer.Ordinal);
         var prefixes = new Dictionary<IPNetwork, RegisteredClient>();
         foreach (ClientRegistration registration in registrations)
@@ -38,7 +42,9 @@ internal sealed class NamedClients
                 throw new ArgumentException($"Choose either network-wide or custom blocked services for {registration.Name}.");
             ClientServices? services = registration.UseGlobalServices ? globalServices :
                 registration.ServicePolicy is { } policy ? new ClientServices(policy) : null;
-            var entry = new RegisteredClient(registration.Name, tags, services);
+            int safeSearch = registration.SafeSearchProviders is null
+                ? globalSafeSearch : SafeSearch.ReadProviders(registration.SafeSearchProviders);
+            var entry = new RegisteredClient(registration.Name, tags, services, registration.BypassFilterRules, safeSearch);
             foreach (string address in registration.Addresses)
             {
                 if (address is null || !ClientConstraint.TryReadNetwork(address, out IPNetwork network))
@@ -56,14 +62,16 @@ internal sealed class NamedClients
     public ClientIdentity Identify(IPAddress address)
     {
         if (exact.Count == 0 && ranges.Length == 0)
-            return new ClientIdentity(address, null, 0, globalServices);
+            return new ClientIdentity(address, null, 0, globalServices, false, globalSafeSearch);
 
         IPAddress lookup = address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
         if (exact.TryGetValue(lookup, out RegisteredClient client))
-            return new ClientIdentity(address, client.Name, client.Tags, client.Services);
+            return new ClientIdentity(address, client.Name, client.Tags, client.Services,
+                client.BypassFilterRules, client.SafeSearchProviders);
         foreach (var entry in ranges)
             if (entry.Key.Contains(lookup))
-                return new ClientIdentity(address, entry.Value.Name, entry.Value.Tags, entry.Value.Services);
-        return new ClientIdentity(address, null, 0, globalServices);
+                return new ClientIdentity(address, entry.Value.Name, entry.Value.Tags,
+                    entry.Value.Services, entry.Value.BypassFilterRules, entry.Value.SafeSearchProviders);
+        return new ClientIdentity(address, null, 0, globalServices, false, globalSafeSearch);
     }
 }

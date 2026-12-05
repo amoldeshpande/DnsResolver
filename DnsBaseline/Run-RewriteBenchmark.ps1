@@ -20,8 +20,10 @@ $rules = @(
     '||refused.rewrite-benchmark.example^$dnsrewrite=REFUSED;;',
     '||empty.rewrite-benchmark.example^$dnsrewrite=NOERROR;;'
 ) -join [Environment]::NewLine
-@{Settings=@{Upstream='127.0.0.1:15354';Subscriptions=@();CustomRules=$rules};
-    RemoteRules=(Get-Content -Raw $filter);Salt=$null;Password=$null} |
+@{Settings=@{Upstream='127.0.0.1:15354';CustomRules=$rules};
+    Lists=@(@{Id=[guid]::NewGuid();Url='https://benchmark.example/filter.txt';Enabled=$true;
+        Allowlist=$false;Updated=[DateTimeOffset]::UtcNow;Rules=(Get-Content -Raw $filter)});
+    Salt=$null;Password=$null} |
     ConvertTo-Json -Compress | Set-Content -Encoding utf8 (Join-Path $run 'state.json')
 
 $env:DOTNET_CLI_HOME = Join-Path $work 'dotnet-home'

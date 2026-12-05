@@ -12,10 +12,29 @@ New-Item -ItemType Directory $run | Out-Null
 $rules = @(
     'only.parity.example',
     '||blocked.parity.example^',
+    '||allowlist-block.parity.example^$important',
+    '|edgeservices.bing.com^$dnsrewrite=192.0.2.42',
+    '@@|start.duckduckgo.com^',
+    '|www.google.ca^',
+    '||allowlist-rewrite.parity.example^$dnsrewrite=192.0.2.90',
+    '||allowlist-device.parity.example^',
     '@@||allowed.blocked.parity.example^',
     '||blocked.allowed.blocked.parity.example^',
     'allowed.blocked.parity.example',
     '0.0.0.0 hosts.parity.example',
+    '192.0.2.30 hosts-address.parity.example hosts-second.parity.example # comment',
+    '192.0.2.31 hosts-address.parity.example',
+    '192.0.2.30 hosts-address.parity.example',
+    '2001:db8::30 hosts-address.parity.example',
+    '2001:db8::31 hosts-v6-only.parity.example',
+    '192.0.2.32 hosts-exempt.parity.example',
+    '@@||hosts-exempt.parity.example^',
+    '192.0.2.33 hosts-rewrite.parity.example',
+    '||hosts-rewrite.parity.example^$dnsrewrite=192.0.2.34',
+    '192.0.2.35 hosts-overlap.parity.example',
+    '||hosts-overlap.parity.example^',
+    '192.0.2.36 hosts-important.parity.example',
+    '||hosts-important.parity.example^$important',
     '||important.parity.example^$important',
     '@@||important.parity.example^',
     '||tie.parity.example^$important',
@@ -278,7 +297,9 @@ $rules = @(
 )
 $registrations = @(
     @{Name='Inherits services';Addresses=@('127.0.0.3');Tags=@();UseGlobalServices=$true},
-    @{Name='Services off';Addresses=@('127.0.0.4');Tags=@();UseGlobalServices=$false},
+    @{Name='Services off';Addresses=@('127.0.0.4');Tags=@();UseGlobalServices=$false;SafeSearchProviders=@()},
+    @{Name='Rules bypassed';Addresses=@('127.0.0.5');Tags=@();BypassFilterRules=$true;SafeSearchProviders=@('Bing','YouTube');
+        ServicePolicy=@{Services=@('YouTube');TimeZone='UTC';Pauses=@()}},
     @{Name='LAN Group';Addresses=@('127.0.0.0/24');Tags=@('device_phone')},
     @{Name='Work Group';Addresses=@('127.0.0.0/28');Tags=@('device_pc','os_windows');
         ServicePolicy=@{Services=@('YouTube');TimeZone='UTC';Pauses=@(0..6 | ForEach-Object { @{Day=$_;Start=0;End=1440} })}},
@@ -287,6 +308,7 @@ $registrations = @(
     @{Name="Lab, Kid's | Tablet";Addresses=@('::1');Tags=@('device_tablet','os_linux')}
 )
 $globalServicePolicy = @{Services=@('Steam');TimeZone='UTC';Pauses=@()}
+$safeSearchProviders = @('Bing','DuckDuckGo','Ecosia','Google','Pixabay','Yandex','YouTube')
 $catalog = @(Get-Content (Join-Path $root 'outputs/DnsResolver/ServiceCatalog.tsv') | ForEach-Object {
     $fields = $_.Split([char]9)
     [pscustomobject]@{Id=$fields[0];Name=$fields[1];Rules=$fields[2..($fields.Length-1)]}
@@ -306,15 +328,41 @@ New-Item -ItemType Directory $resolverData | Out-Null
 @{DnsAddresses=@('127.0.0.1','::1');DnsPort=15655;Workers=2;AdminAddress='127.0.0.1:15681'} |
     ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $resolverData 'listeners.json')
 $remoteRewrite = '||rewrite-disable.parity.example^$dnsrewrite=192.0.2.51'
+$blockListId = [guid]::NewGuid()
+$allowListId = [guid]::NewGuid()
+$listUpdated = [DateTimeOffset]::UtcNow
+$remoteAllowlist = @(
+    'allowlist-block.parity.example',
+    '@@||allowlist-rewrite.parity.example^',
+    '||allowlist-device.parity.example^$client=127.0.0.2'
+) -join [Environment]::NewLine
+$allowFiles = Join-Path $run 'data/filters'
+New-Item -ItemType Directory -Force $allowFiles | Out-Null
+$remoteAllowlist | Set-Content -Encoding ascii (Join-Path $allowFiles '1.txt')
 $customRules = $rules | Where-Object { $_ -ne $remoteRewrite }
-@{Settings=@{Upstream='127.0.0.1:15654';Subscriptions=@();CustomRules=($customRules -join [Environment]::NewLine);
-    Clients=$registrations;GlobalServicePolicy=$globalServicePolicy};RemoteRules=$remoteRewrite;Salt=$null;Password=$null} |
+@{Settings=@{Upstream='127.0.0.1:15654';CustomRules=($customRules -join [Environment]::NewLine);
+    Clients=$registrations;GlobalServicePolicy=$globalServicePolicy;SafeSearchProviders=$safeSearchProviders};
+    Lists=@(
+        @{Id=$blockListId;Url='https://127.0.0.1:1/block.txt';Allowlist=$false;Enabled=$true;Updated=$listUpdated;
+            Rules=($remoteRewrite + "`n||list-only.parity.example^");LastAttempt=$listUpdated.AddHours(-2)},
+        @{Id=$allowListId;Url='https://127.0.0.1:1/allow.txt';Allowlist=$true;Enabled=$true;Updated=$listUpdated;
+            Rules=$remoteAllowlist}
+    );
+    Salt=$null;Password=$null} |
     ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 (Join-Path $resolverData 'state.json')
 $config = Join-Path $run 'AdGuardHome.yaml'
 $yamlRules = ($rules | ForEach-Object { "  - '" + $_.Replace("'","''") + "'" }) -join [Environment]::NewLine
 $yamlClients = $(foreach ($client in $registrations) {
     "    - name: '" + $client.Name.Replace("'","''") + "'"
-    '      use_global_settings: true'
+    if ($null -ne $client.SafeSearchProviders -or $client.BypassFilterRules) {
+        '      use_global_settings: false'
+        '      filtering_enabled: ' + (-not $client.BypassFilterRules).ToString().ToLowerInvariant()
+        '      safe_search:'
+        '        enabled: ' + ($client.SafeSearchProviders.Count -gt 0).ToString().ToLowerInvariant()
+        foreach ($provider in $client.SafeSearchProviders) { '        ' + $provider.ToLowerInvariant() + ': true' }
+    } else {
+        '      use_global_settings: true'
+    }
     '      ids:'
     foreach ($address in $client.Addresses) { "        - '$address'" }
     '      tags:'
@@ -350,11 +398,17 @@ filtering:
   filtering_enabled: true
   blocking_mode: nxdomain
   blocked_response_ttl: 10
+  safe_search: {enabled: true, bing: true, duckduckgo: true, ecosia: true, google: true, pixabay: true, yandex: true, youtube: true}
   blocked_services:
     ids: [steam]
     schedule:
       time_zone: UTC
 filters: []
+whitelist_filters:
+  - enabled: true
+    url: https://allowlist.parity.example/rules.txt
+    name: Parity allowlist
+    id: 1
 clients:
   persistent:
 $yamlClients
@@ -373,6 +427,7 @@ dotnet build (Join-Path $root 'outputs/DnsFilter.slnx') -m:1 -c Release --artifa
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 
 $upstream = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,15654))
+$upstreamTcp = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,15654)
 $processes = @()
 function Start-Resolver([string]$Path,[string[]]$Arguments,[string]$Label) {
     Start-Process -FilePath $Path -ArgumentList $Arguments -WindowStyle Hidden -PassThru -WorkingDirectory $run `
@@ -414,7 +469,127 @@ function Write-DnsAnswer([byte[]]$Owner,[byte]$Type,[byte[]]$Value) {
     [byte[]]@(0,$Type,0,1,0,0,0,60,0,$Value.Length)
     $Value
 }
-function Invoke-DnsQuery([int]$Port,[string]$Domain,[byte]$Type,[string]$Source,[switch]$Tcp) {
+function Invoke-SyntheticUpstream {
+    $upstreamConnection = $null
+    $requestPacket = $null
+    if ($upstream.Available -gt 0) {
+        $peer = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
+        $requestPacket = $upstream.Receive([ref]$peer)
+    } elseif ($upstreamTcp.Pending()) {
+        $upstreamConnection = $upstreamTcp.AcceptTcpClient()
+        $upstreamConnection.ReceiveTimeout = 500
+        $upstreamStream = $upstreamConnection.GetStream()
+        $upstreamReader = [IO.BinaryReader]::new($upstreamStream)
+        $size = 256 * $upstreamReader.ReadByte() + $upstreamReader.ReadByte()
+        $requestPacket = $upstreamReader.ReadBytes($size)
+    }
+    if ($requestPacket) {
+
+        $questionEnd = 12
+        $forwarded = Read-DnsName $requestPacket ([ref]$questionEnd)
+        $questionEnd += 4
+        $requestPacket[2] = 129
+        $requestPacket[3] = 128
+        $answerCount = 1
+        $record = if ($forwarded -eq 'missing-target.parity.example') {
+            $requestPacket[3] = 131
+        } elseif ($forwarded -eq 'first-target.parity.example') {
+            @(192,12,0,5,0,1,0,0,0,60,0,7,4,108,101,97,102,192,12)
+        } elseif ($forwarded -in 'block-answer.parity.example','allow-answer.parity.example') {
+            Write-DnsAnswer @(192,12) 5 (Write-DnsName 'blocked-target.parity.example')
+        } elseif ($forwarded -eq 'allowed-target-answer.parity.example') {
+            Write-DnsAnswer @(192,12) 5 (Write-DnsName 'allowed.blocked-subtree.parity.example')
+        } elseif ($forwarded -eq 'hosts-target-answer.parity.example') {
+            Write-DnsAnswer @(192,12) 5 (Write-DnsName 'hosts-address.parity.example')
+        } elseif ($forwarded -eq 'chain-answer.parity.example') {
+            $answerCount = 3
+            $intermediate = Write-DnsName 'hop.parity.example'
+            $blocked = Write-DnsName 'blocked-target.parity.example'
+            Write-DnsAnswer @(192,12) 5 $intermediate
+            Write-DnsAnswer $intermediate 5 $blocked
+            Write-DnsAnswer $blocked 1 @(192,0,2,1)
+        } elseif ($forwarded -in 'block-ipv4.parity.example','blocked-target.parity.example') {
+            $answerCount = 2
+            Write-DnsAnswer @(192,12) 1 @(192,0,2,1)
+            Write-DnsAnswer @(192,12) 1 @(192,0,2,77)
+        } elseif ($forwarded -eq 'block-ipv6.parity.example') {
+            Write-DnsAnswer @(192,12) 28 ([Net.IPAddress]::Parse('2001:db8::77').GetAddressBytes())
+        } elseif ($forwarded -in 'typed-cname-answer.parity.example','typed-allow-query.parity.example','typed-a-answer.parity.example') {
+            $target = if ($forwarded.StartsWith('typed-a-answer')) {
+                'typed-a-target.parity.example'
+            } else {
+                'typed-cname-target.parity.example'
+            }
+            $answerCount = 2
+            $wireName = Write-DnsName $target
+            Write-DnsAnswer @(192,12) 5 $wireName
+            if ($Type -eq 28) {
+                Write-DnsAnswer $wireName 28 ([Net.IPAddress]::Parse('2001:db8::1').GetAddressBytes())
+            } else {
+                Write-DnsAnswer $wireName 1 @(192,0,2,1)
+            }
+        } elseif ($forwarded -eq 'typed-address-a.parity.example') {
+            Write-DnsAnswer @(192,12) 1 @(192,0,2,79)
+        } elseif ($forwarded -eq 'typed-address-https.parity.example') {
+            Write-DnsAnswer @(192,12) 1 @(192,0,2,80)
+        } elseif ($forwarded -eq 'typed-address-v6.parity.example') {
+            Write-DnsAnswer @(192,12) 28 ([Net.IPAddress]::Parse('2001:db8::80').GetAddressBytes())
+        } elseif ($forwarded -in 'client-answer.parity.example','client-allow-answer.parity.example') {
+            Write-DnsAnswer @(192,12) 5 (Write-DnsName 'client-answer-target.parity.example')
+        } elseif ($forwarded -eq 'client-address.parity.example') {
+            Write-DnsAnswer @(192,12) 1 @(192,0,2,81)
+        } elseif ($forwarded -eq 'wildcard-response.parity.example') {
+            Write-DnsAnswer @(192,12) 5 (Write-DnsName 'target-ads.wildcard.parity.example')
+        } elseif ($forwarded -eq 'wildcard-address.parity.example') {
+            Write-DnsAnswer @(192,12) 1 @(198,51,100,7)
+        } elseif ($forwarded -eq 'denyallow-response.parity.example') {
+            Write-DnsAnswer @(192,12) 5 (Write-DnsName 'deep.docs.denyallow.parity.example')
+        } elseif ($forwarded -eq 'regex-response.parity.example') {
+            Write-DnsAnswer @(192,12) 1 @(203,0,113,77)
+        } elseif ($forwarded -eq 'named-response.parity.example') {
+            Write-DnsAnswer @(192,12) 5 (Write-DnsName 'named-response-target.parity.example')
+        } elseif ($forwarded -in 'tag-response.parity.example','tag-allow-response.parity.example') {
+            Write-DnsAnswer @(192,12) 5 (Write-DnsName 'tag-response-target.parity.example')
+        } elseif ($forwarded -eq 'tag-address.parity.example') {
+            Write-DnsAnswer @(192,12) 1 @(192,0,2,82)
+        } elseif ($forwarded.StartsWith('hint-')) {
+            $rdata = switch ($forwarded.Split('.')[0]) {
+                'hint-v6' { @(0,1,0,0,6,0,16) + [Net.IPAddress]::Parse('2001:db8::77').GetAddressBytes() }
+                'hint-mixed' { @(0,1,0,0,4,0,8,192,0,2,1,192,0,2,77) }
+                'hint-allow-first' { @(0,1,0,0,4,0,8,192,0,2,78,192,0,2,77) }
+                'hint-block-first' { @(0,1,0,0,4,0,8,192,0,2,77,192,0,2,78) }
+                'hint-none' { @(0,1,0,0,3,0,2,1,187) }
+                'hint-alias-mode' { @(0,0) + (Write-DnsName 'blocked-target.parity.example') }
+                'hint-allowed' { @(0,1,0,0,4,0,4,192,0,2,1) }
+                'hint-typed-a' { @(0,1,0,0,4,0,4,192,0,2,79) }
+                'hint-typed-https' { @(0,1,0,0,4,0,4,192,0,2,80) }
+                'hint-typed-v6' { @(0,1,0,0,6,0,16) + [Net.IPAddress]::Parse('2001:db8::80').GetAddressBytes() }
+                default { @(0,1,0,0,4,0,4,192,0,2,77) }
+            }
+            Write-DnsAnswer @(192,12) $Type $rdata
+        } elseif ($Type -eq 1) {
+            @(192,12,0,1,0,1,0,0,0,60,0,4,192,0,2,1)
+        } elseif ($Type -eq 28) {
+            @(192,12,0,28,0,1,0,0,0,60,0,16,32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,1)
+        }
+        $requestPacket[6] = 0
+        $requestPacket[7] = if ($null -eq $record) { 0 } else { $answerCount }
+        [Array]::Clear($requestPacket,8,4)
+        [byte[]]$answer = $requestPacket[0..($questionEnd - 1)]
+        if ($null -ne $record) { $answer += [byte[]]$record }
+        if ($upstreamConnection) {
+            try {
+                [byte[]]$frame = @([byte]($answer.Length -shr 8),[byte]($answer.Length -band 255)) + $answer
+                $upstreamStream.Write($frame,0,$frame.Length)
+            } finally { $upstreamConnection.Dispose() }
+        } else {
+            [void]$upstream.Send($answer,$answer.Length,$peer)
+        }
+        return $forwarded
+    }
+}
+function Invoke-DnsQuery([int]$Port,[string]$Domain,[byte]$Type,[string]$Source,[switch]$Tcp,
+    [switch]$Authority,[switch]$Cacheable) {
     $address = [Net.IPAddress]::Parse($Source)
     $endpoint = [Net.IPEndPoint]::new($address,0)
     $client = if ($Tcp) { [Net.Sockets.TcpClient]::new($endpoint) } else { [Net.Sockets.UdpClient]::new($endpoint) }
@@ -427,7 +602,8 @@ function Invoke-DnsQuery([int]$Port,[string]$Domain,[byte]$Type,[string]$Source,
         $client.Connect($serverAddress,$Port)
         $request = [Collections.Generic.List[byte]]::new()
         # Set the AD bit so this comparison exercises forwarding even when the question repeats.
-        $request.AddRange([byte[]]@(13,47,1,32,0,1,0,0,0,0,0,0))
+        $flags = if ($Cacheable) { 0 } else { 32 }
+        $request.AddRange([byte[]]@(13,47,1,$flags,0,1,0,0,0,0,0,0))
         foreach ($label in $Domain.Split('.')) {
             $request.Add([byte]$label.Length)
             $request.AddRange([Text.Encoding]::ASCII.GetBytes($label))
@@ -435,120 +611,30 @@ function Invoke-DnsQuery([int]$Port,[string]$Domain,[byte]$Type,[string]$Source,
         $request.AddRange([byte[]]@(0,0,$Type,0,1))
         $packet = $request.ToArray()
         $forwarded = '-'
+        $client.Client.ReceiveTimeout = 1000
         if ($Tcp) {
             $stream = $client.GetStream()
-            $stream.ReadTimeout = 2000
-            $stream.WriteTimeout = 2000
+            $stream.WriteTimeout = 1000
             [byte[]]$frame = @([byte]($packet.Length -shr 8),[byte]($packet.Length -band 255)) + $packet
             $stream.Write($frame,0,$frame.Length)
+        } else {
+            [void]$client.Send($packet,$packet.Length)
+        }
+
+        for ($i=0; $i -lt 100 -and $client.Available -eq 0; $i++) {
+            $forwardedName = Invoke-SyntheticUpstream
+            if ($forwardedName) { $forwarded = $forwardedName }
+            Start-Sleep -Milliseconds 5
+        }
+        if ($Tcp) {
             $reader = [IO.BinaryReader]::new($stream)
             $size = 256 * $reader.ReadByte() + $reader.ReadByte()
             $response = $reader.ReadBytes($size)
         } else {
-        $client.Client.ReceiveTimeout = 1000
-        [void]$client.Send($packet,$packet.Length)
+            $clientPeer = [Net.IPEndPoint]::new($serverAddress,0)
+            $response = $client.Receive([ref]$clientPeer)
+        }
 
-        for ($i=0; $i -lt 100 -and $client.Available -eq 0; $i++) {
-            if ($upstream.Available -gt 0) {
-                $peer = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
-                $requestPacket = $upstream.Receive([ref]$peer)
-                $questionEnd = 12
-                $forwarded = Read-DnsName $requestPacket ([ref]$questionEnd)
-                $questionEnd += 4
-                $requestPacket[2] = 129
-                $requestPacket[3] = 128
-                $answerCount = 1
-                $record = if ($forwarded -eq 'missing-target.parity.example') {
-                    $requestPacket[3] = 131
-                } elseif ($forwarded -eq 'first-target.parity.example') {
-                    @(192,12,0,5,0,1,0,0,0,60,0,7,4,108,101,97,102,192,12)
-                } elseif ($forwarded -in 'block-answer.parity.example','allow-answer.parity.example') {
-                    Write-DnsAnswer @(192,12) 5 (Write-DnsName 'blocked-target.parity.example')
-                } elseif ($forwarded -eq 'allowed-target-answer.parity.example') {
-                    Write-DnsAnswer @(192,12) 5 (Write-DnsName 'allowed.blocked-subtree.parity.example')
-                } elseif ($forwarded -eq 'chain-answer.parity.example') {
-                    $answerCount = 3
-                    $intermediate = Write-DnsName 'hop.parity.example'
-                    $blocked = Write-DnsName 'blocked-target.parity.example'
-                    Write-DnsAnswer @(192,12) 5 $intermediate
-                    Write-DnsAnswer $intermediate 5 $blocked
-                    Write-DnsAnswer $blocked 1 @(192,0,2,1)
-                } elseif ($forwarded -in 'block-ipv4.parity.example','blocked-target.parity.example') {
-                    $answerCount = 2
-                    Write-DnsAnswer @(192,12) 1 @(192,0,2,1)
-                    Write-DnsAnswer @(192,12) 1 @(192,0,2,77)
-                } elseif ($forwarded -eq 'block-ipv6.parity.example') {
-                    Write-DnsAnswer @(192,12) 28 ([Net.IPAddress]::Parse('2001:db8::77').GetAddressBytes())
-                } elseif ($forwarded -in 'typed-cname-answer.parity.example','typed-allow-query.parity.example','typed-a-answer.parity.example') {
-                    $target = if ($forwarded.StartsWith('typed-a-answer')) {
-                        'typed-a-target.parity.example'
-                    } else {
-                        'typed-cname-target.parity.example'
-                    }
-                    $answerCount = 2
-                    $wireName = Write-DnsName $target
-                    Write-DnsAnswer @(192,12) 5 $wireName
-                    if ($Type -eq 28) {
-                        Write-DnsAnswer $wireName 28 ([Net.IPAddress]::Parse('2001:db8::1').GetAddressBytes())
-                    } else {
-                        Write-DnsAnswer $wireName 1 @(192,0,2,1)
-                    }
-                } elseif ($forwarded -eq 'typed-address-a.parity.example') {
-                    Write-DnsAnswer @(192,12) 1 @(192,0,2,79)
-                } elseif ($forwarded -eq 'typed-address-https.parity.example') {
-                    Write-DnsAnswer @(192,12) 1 @(192,0,2,80)
-                } elseif ($forwarded -eq 'typed-address-v6.parity.example') {
-                    Write-DnsAnswer @(192,12) 28 ([Net.IPAddress]::Parse('2001:db8::80').GetAddressBytes())
-                } elseif ($forwarded -in 'client-answer.parity.example','client-allow-answer.parity.example') {
-                    Write-DnsAnswer @(192,12) 5 (Write-DnsName 'client-answer-target.parity.example')
-                } elseif ($forwarded -eq 'client-address.parity.example') {
-                    Write-DnsAnswer @(192,12) 1 @(192,0,2,81)
-                } elseif ($forwarded -eq 'wildcard-response.parity.example') {
-                    Write-DnsAnswer @(192,12) 5 (Write-DnsName 'target-ads.wildcard.parity.example')
-                } elseif ($forwarded -eq 'wildcard-address.parity.example') {
-                    Write-DnsAnswer @(192,12) 1 @(198,51,100,7)
-                } elseif ($forwarded -eq 'denyallow-response.parity.example') {
-                    Write-DnsAnswer @(192,12) 5 (Write-DnsName 'deep.docs.denyallow.parity.example')
-                } elseif ($forwarded -eq 'regex-response.parity.example') {
-                    Write-DnsAnswer @(192,12) 1 @(203,0,113,77)
-                } elseif ($forwarded -eq 'named-response.parity.example') {
-                    Write-DnsAnswer @(192,12) 5 (Write-DnsName 'named-response-target.parity.example')
-                } elseif ($forwarded -in 'tag-response.parity.example','tag-allow-response.parity.example') {
-                    Write-DnsAnswer @(192,12) 5 (Write-DnsName 'tag-response-target.parity.example')
-                } elseif ($forwarded -eq 'tag-address.parity.example') {
-                    Write-DnsAnswer @(192,12) 1 @(192,0,2,82)
-                } elseif ($forwarded.StartsWith('hint-')) {
-                    $rdata = switch ($forwarded.Split('.')[0]) {
-                        'hint-v6' { @(0,1,0,0,6,0,16) + [Net.IPAddress]::Parse('2001:db8::77').GetAddressBytes() }
-                        'hint-mixed' { @(0,1,0,0,4,0,8,192,0,2,1,192,0,2,77) }
-                        'hint-allow-first' { @(0,1,0,0,4,0,8,192,0,2,78,192,0,2,77) }
-                        'hint-block-first' { @(0,1,0,0,4,0,8,192,0,2,77,192,0,2,78) }
-                        'hint-none' { @(0,1,0,0,3,0,2,1,187) }
-                        'hint-alias-mode' { @(0,0) + (Write-DnsName 'blocked-target.parity.example') }
-                        'hint-allowed' { @(0,1,0,0,4,0,4,192,0,2,1) }
-                        'hint-typed-a' { @(0,1,0,0,4,0,4,192,0,2,79) }
-                        'hint-typed-https' { @(0,1,0,0,4,0,4,192,0,2,80) }
-                        'hint-typed-v6' { @(0,1,0,0,6,0,16) + [Net.IPAddress]::Parse('2001:db8::80').GetAddressBytes() }
-                        default { @(0,1,0,0,4,0,4,192,0,2,77) }
-                    }
-                    Write-DnsAnswer @(192,12) $Type $rdata
-                } elseif ($Type -eq 1) {
-                    @(192,12,0,1,0,1,0,0,0,60,0,4,192,0,2,1)
-                } elseif ($Type -eq 28) {
-                    @(192,12,0,28,0,1,0,0,0,60,0,16,32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,1)
-                }
-                $requestPacket[6] = 0
-                $requestPacket[7] = if ($null -eq $record) { 0 } else { $answerCount }
-                [Array]::Clear($requestPacket,8,4)
-                [byte[]]$answer = $requestPacket[0..($questionEnd - 1)]
-                if ($null -ne $record) { $answer += [byte[]]$record }
-                [void]$upstream.Send($answer,$answer.Length,$peer)
-            }
-            Start-Sleep -Milliseconds 5
-        }
-        $clientPeer = [Net.IPEndPoint]::new($serverAddress,0)
-        $response = $client.Receive([ref]$clientPeer)
-        }
         if ($response.Length -lt $packet.Length -or $response[0] -ne 13 -or $response[1] -ne 47 -or
             ($response[2] -band 128) -eq 0) { throw "Invalid DNS response for $Domain." }
         $rcode = $response[3] -band 15
@@ -577,12 +663,25 @@ function Invoke-DnsQuery([int]$Port,[string]$Domain,[byte]$Type,[string]$Source,
             $offset = $next
             "${owner}:${rrType}:${ttl}=$value"
         }
-        "$rcode/$($records -join ',')/$($forwarded.ToLowerInvariant())"
+        $result = "$rcode/$($records -join ',')/$($forwarded.ToLowerInvariant())"
+        if ($Authority) {
+            $count = 256 * $response[8] + $response[9]
+            if ($count -eq 1) {
+                $owner = Read-DnsName $response ([ref]$offset)
+                $rrType = 256 * $response[$offset] + $response[$offset+1]
+                $ttl = 16777216L * $response[$offset+4] + 65536 * $response[$offset+5] + 256 * $response[$offset+6] + $response[$offset+7]
+                $result += "/${owner}:${rrType}:$ttl"
+            } elseif ($count -ne 0) {
+                throw "Unexpected authority count for ${Domain}: $count"
+            }
+        }
+        $result
     }
     finally { $client.Dispose() }
 }
 
 try {
+    $upstreamTcp.Start()
     $processes += Start-Resolver $reference @('--no-check-update','--no-permcheck','--web-addr','127.0.0.1:15680',
         '--work-dir',('"{0}"' -f $run),'--config',('"{0}"' -f $config)) 'adguard'
     $dll = Join-Path $artifacts 'bin/DnsResolver/release/DnsResolver.dll'
@@ -597,6 +696,8 @@ try {
     }
     $names = @(
         'control','only','child.only','hosts','child.hosts','blocked','child.blocked','unblocked',
+        'allowlist-block','child.allowlist-block','allowlist-rewrite','sub.allowlist-rewrite',
+        'allowlist-device','allowlist-device@127.0.0.2',
         'allowed.blocked','child.allowed.blocked','blocked.allowed.blocked','IMPORTANT','child.important',
         'tie','child.tie','important-allow','disabled','child.disabled','disabled-exception','disabled-priority',
         'rewrite','rewrite:28','rewrite:5','sub.rewrite','ordinary-allow.rewrite','select.rewrite',
@@ -811,8 +912,152 @@ try {
     $referenceTags = (Invoke-RestMethod 'http://127.0.0.1:15680/control/clients').supported_tags
     $resolverTags = (Invoke-RestMethod "$admin/api/config" -WebSession $session).supportedTags
     if (Compare-Object $referenceTags $resolverTags -CaseSensitive) { throw 'The built-in client tag lists differ.' }
-    $edit = @{upstream='127.0.0.1:15654';subscriptions=@();customRules=($rules -join [Environment]::NewLine);
-        clients=$registrations;globalServicePolicy=$globalServicePolicy}
+    $listUrl = "$admin/api/filter-lists"
+    $checkUrl = "$admin/api/domain-check"
+    $probe = @{domain='block-answer.parity.example';client='127.0.0.1';type=1}
+    $beforeProbe = (Invoke-RestMethod "$admin/api/queries" -WebSession $session).queries[0].time
+    $unauthorized = Invoke-WebRequest $checkUrl @post -Body ($probe | ConvertTo-Json) -SkipHttpErrorCheck
+    if ($unauthorized.StatusCode -ne 401) { throw 'An unauthenticated domain check was accepted.' }
+    function Invoke-DomainProbe([hashtable]$Probe) {
+        $probeClient = [Net.Http.HttpClient]::new()
+        try {
+            $probeClient.DefaultRequestHeaders.Add('X-Dns-Admin','1')
+            $probeClient.DefaultRequestHeaders.Add('Cookie',$session.Cookies.GetCookieHeader([uri]$admin))
+            $payload = [Net.Http.StringContent]::new(($Probe | ConvertTo-Json),[Text.Encoding]::UTF8,'application/json')
+            $reply = $probeClient.PostAsync($checkUrl,$payload)
+            while (!$reply.IsCompleted) {
+                $null = Invoke-SyntheticUpstream
+                Start-Sleep -Milliseconds 5
+            }
+            $response = $reply.GetAwaiter().GetResult()
+            $null = $response.EnsureSuccessStatusCode()
+            return $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+        } finally { $probeClient.Dispose() }
+    }
+    $checked = Invoke-DomainProbe $probe
+    if ($checked.responseCode -ne 3 -or $checked.answers -ne 0 -or
+        $checked.query.reason.answer -cne 'blocked-target.parity.example' -or $checked.query.reason.answerType -cne 'CNAME') {
+        throw 'The domain check did not report the upstream answer that triggered a block.'
+    }
+    $probe.client = '127.0.0.5'
+    $checked = Invoke-DomainProbe $probe
+    $afterProbe = (Invoke-RestMethod "$admin/api/queries" -WebSession $session).queries
+    if ($checked.responseCode -ne 0 -or $checked.answers -ne 1 -or $checked.query.clientName -cne 'Rules bypassed' -or
+        !$checked.query.dashboardCheck -or !$afterProbe[0].dashboardCheck -or !$afterProbe[1].dashboardCheck -or
+        $afterProbe[0].clientName -cne 'Rules bypassed' -or $afterProbe[1].reason.answer -cne 'blocked-target.parity.example' -or
+        $afterProbe[2].dashboardCheck -or $afterProbe[2].time -ne $beforeProbe) {
+        throw 'Domain checks did not record exactly one labeled entry per selected client.'
+    }
+    $scheduleUrl = "$listUrl/schedule"
+    $invalid = Invoke-WebRequest $scheduleUrl @post -Body '{"hours":169}' -WebSession $session -SkipHttpErrorCheck
+    if ($invalid.StatusCode -ne 400) { throw 'An invalid refresh interval was accepted.' }
+    Invoke-RestMethod $scheduleUrl @post -Body '{"hours":1}' -WebSession $session | Out-Null
+    for ($attempt=0; $attempt -lt 250; $attempt++) {
+        $scheduled = Invoke-RestMethod "$admin/api/config" -WebSession $session
+        if (!$scheduled.listsBusy -and ($scheduled.lists | Where-Object id -eq $blockListId).error) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    $scheduleData = Get-Content -Raw (Join-Path $resolverData 'state.json') | ConvertFrom-Json
+    $scheduledList = $scheduleData.lists | Where-Object id -eq $blockListId
+    if ($attempt -ge 250 -or $scheduled.listRefreshHours -ne 1 -or $scheduleData.listRefreshHours -ne 1 -or
+        !$scheduledList.lastAttempt -or !$scheduledList.updated -or !$scheduledList.rules.Contains('list-only.parity.example') -or
+        ($scheduleData.lists | Where-Object id -eq $allowListId).lastAttempt) {
+        throw 'Scheduled refresh did not select the overdue list and retain its last good copy.'
+    }
+    Invoke-RestMethod $scheduleUrl @post -Body '{"hours":0}' -WebSession $session | Out-Null
+    $unauthorized = Invoke-WebRequest $listUrl @post -Body '{"action":"add","url":"https://127.0.0.1:1/new.txt"}' -SkipHttpErrorCheck
+    if ($unauthorized.StatusCode -ne 401) { throw 'An unauthenticated list mutation was accepted.' }
+    $invalid = Invoke-WebRequest $listUrl @post -Body '{"action":"add","url":"http://127.0.0.1:1/new.txt"}' -WebSession $session -SkipHttpErrorCheck
+    if ($invalid.StatusCode -ne 400) { throw 'An HTTP list URL was accepted.' }
+    function Invoke-ListChange([hashtable]$Change) {
+        Invoke-RestMethod $listUrl @post -Body ($Change | ConvertTo-Json) -WebSession $session | Out-Null
+        for ($attempt=0; $attempt -lt 250; $attempt++) {
+            $listState = Invoke-RestMethod "$admin/api/config" -WebSession $session
+            if (!$listState.listsBusy) {
+                if ($listState.listError) { throw $listState.listError }
+                return $listState
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        throw 'The list update did not finish.'
+    }
+    $domain = 'list-only.parity.example'
+    $before = Invoke-DnsQuery 15655 $domain 1 '127.0.0.1' -Cacheable
+    if ($before -notmatch '^3/') { throw 'The seeded blocklist did not apply.' }
+    function Get-QueryDetails([string]$Domain, [string]$Source) {
+        $log = Invoke-RestMethod "$admin/api/queries" -WebSession $session
+        return $log.queries | Where-Object { $_.domain -eq $Domain -and $_.client -eq $Source } | Select-Object -First 1
+    }
+    foreach ($case in @(
+        @{Domain=$domain;Type=1;Decision='Blocked';Origin='https://127.0.0.1:1/block.txt';Rule='||list-only.parity.example^'},
+        @{Domain='allowlist-block.parity.example';Type=1;Decision='Allowed';Origin='https://127.0.0.1:1/allow.txt';Rule='allowlist-block.parity.example'},
+        @{Domain='allowed.blocked.parity.example';Type=1;Decision='Allowed';Origin='Custom rules';Rule='@@||allowed.blocked.parity.example^'},
+        @{Domain='named-range.parity.example';Type=1;Decision='Blocked';Origin='Custom rules';Rule='||named-range.parity.example^$client=''Work Group'''},
+        @{Domain='block-answer.parity.example';Type=1;Decision='Blocked by upstream answer';Origin='Custom rules';
+            Rule='||blocked-target.parity.example^';Answer='blocked-target.parity.example';AnswerType='CNAME'},
+        @{Domain='block-ipv4.parity.example';Type=1;Decision='Blocked by upstream answer';Origin='Custom rules';
+            Rule='||192.0.2.77^';Answer='192.0.2.77';AnswerType='IPv4 address'},
+        @{Domain='hint-v6.parity.example';Type=65;Decision='Blocked by upstream answer';Origin='Custom rules';
+            Rule='||2001:db8::77^';Answer='2001:db8::77';AnswerType='HTTPS IPv6 hint'},
+        @{Domain='rewrite.parity.example';Type=1;Decision='Rewritten';Origin='Custom rules';Rule='||rewrite.parity.example^$dnsrewrite=192.0.2.44'},
+        @{Domain='youtube.com';Type=1;Client=$serviceSources.youtube;Decision='Blocked service';Origin='Blocked service: YouTube'},
+        @{Domain='blocked.parity.example';Type=1;Client='127.0.0.5';Decision='Forwarded';Origin='Client bypasses DNS filter rules'}
+    )) {
+        $source = $case.Client ?? '127.0.0.1'
+        $null = Invoke-DnsQuery 15655 $case.Domain $case.Type $source
+        $query = Get-QueryDetails $case.Domain $source
+        if ($query.decision -cne $case.Decision -or $query.reason.source -cne $case.Origin -or
+            ($case.Rule -and $query.reason.rule -cne $case.Rule) -or
+            ($case.Answer -and ($query.reason.answer -cne $case.Answer -or $query.reason.answerType -cne $case.AnswerType))) {
+            throw "Incorrect query details for $($case.Domain): $($query | ConvertTo-Json -Compress)"
+        }
+    }
+    $beforeLists = (Invoke-RestMethod "$admin/api/config" -WebSession $session).lists
+    $beforeBlock = $beforeLists | Where-Object id -eq $blockListId
+    $listState = Invoke-ListChange @{action='refresh';id=$blockListId}
+    $block = $listState.lists | Where-Object id -eq $blockListId
+    $allow = $listState.lists | Where-Object id -eq $allowListId
+    $failureLog = Get-Content -Raw (Join-Path $resolverData 'filter-list-error.log')
+    if ($failureLog -notmatch 'SocketException' -or $failureLog -notmatch [regex]::Escape($blockListId.ToString())) {
+        throw 'The list refresh log did not record the inner exception and list identifier.'
+    }
+    $logResponse = Invoke-WebRequest "$listUrl/log" -WebSession $session
+    $privateLog = Invoke-WebRequest "$listUrl/log" -SkipHttpErrorCheck
+    if ($logResponse.Content -cne $failureLog -or $privateLog.StatusCode -ne 401) {
+        throw 'The dashboard refresh log differed from disk or was accessible without sign-in.'
+    }
+    if (!$block.error -or $block.updated -ne $beforeBlock.updated -or !$allow -or $allow.error -or
+        (Invoke-DnsQuery 15655 $domain 1 '127.0.0.1' -Cacheable) -notmatch '^3/') {
+        throw 'A failed refresh did not preserve the last good copy and the other list.'
+    }
+    $listState = Invoke-ListChange @{action='add';url='https://127.0.0.1:1/new.txt';allowlist=$true}
+    $newList = $listState.lists | Where-Object url -eq 'https://127.0.0.1:1/new.txt'
+    if (!$newList.error -or $newList.updated -or !$newList.allowlist) {
+        throw 'A failed first download was not reported on its row.'
+    }
+    $null = Invoke-ListChange @{action='disable';id=$blockListId}
+    if ((Invoke-DnsQuery 15655 $domain 1 '127.0.0.1' -Cacheable) -notmatch '^0/') { throw 'Disabling a list did not take effect.' }
+    $null = Invoke-ListChange @{action='enable';id=$blockListId}
+    if ((Invoke-DnsQuery 15655 $domain 1 '127.0.0.1' -Cacheable) -notmatch '^3/') { throw 'Re-enabling a list did not take effect.' }
+    $settings = (Invoke-RestMethod "$admin/api/config" -WebSession $session).settings
+    $settings.customRules += "`n! settings save without refresh"
+    Invoke-RestMethod "$admin/api/config" @post -Body ($settings | ConvertTo-Json -Depth 6) -WebSession $session | Out-Null
+    for ($attempt=0; $attempt -lt 40; $attempt++) {
+        $listState = Invoke-RestMethod "$admin/api/config" -WebSession $session
+        if ($listState.settings.customRules -eq $settings.customRules) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if ($attempt -ge 40 -or $listState.lists.Count -ne 3 -or
+        (Invoke-DnsQuery 15655 $domain 1 '127.0.0.1' -Cacheable) -notmatch '^3/') {
+        throw 'Saving settings interfered with the filter lists.'
+    }
+    foreach ($id in $blockListId,$allowListId,$newList.id) {
+        $listState = Invoke-ListChange @{action='remove';id=$id}
+    }
+    $savedLists = (Get-Content -Raw (Join-Path $resolverData 'state.json') | ConvertFrom-Json).lists
+    if ($listState.lists.Count -ne 0 -or $savedLists.Count -ne 0) { throw 'List removal did not persist.' }
+    $edit = @{upstream='127.0.0.1:15654';customRules=($rules -join [Environment]::NewLine);
+        clients=$registrations;globalServicePolicy=$globalServicePolicy;safeSearchProviders=$safeSearchProviders}
     Invoke-RestMethod "$admin/api/config" @post -Body ($edit | ConvertTo-Json -Depth 5) -WebSession $session | Out-Null
     for ($attempt=0; $attempt -lt 40; $attempt++) {
         $configStatus = Invoke-RestMethod "$admin/api/config" -WebSession $session
@@ -849,6 +1094,347 @@ try {
         ($saved.clients | Where-Object name -eq 'Services off').useGlobalServices) {
         throw 'Network-wide schedule or client choices were not saved.'
     }
+    $modeCases = @(
+        @{Domain='blocked.parity.example';Type=1},
+        @{Domain='blocked.parity.example';Type=28},
+        @{Domain='blocked.parity.example';Type=65},
+        @{Domain='blocked.parity.example';Type=16},
+        @{Domain='youtube.com';Type=1;Source=$serviceSources.youtube},
+        @{Domain='youtube.com';Type=28;Source=$serviceSources.youtube},
+        @{Domain='youtube.com';Type=65;Source=$serviceSources.youtube},
+        @{Domain='youtube.com';Type=16;Source=$serviceSources.youtube},
+        @{Domain='negative.parity.example';Type=1},
+        @{Domain='block-ipv4.parity.example';Type=1},
+        @{Domain='block-ipv6.parity.example';Type=28},
+        @{Domain='hint-v4.parity.example';Type=65}
+    )
+    $edit.blocking = @{mode='custom_ip';ttl=37;ipv4='2001:db8::55';ipv6='192.0.2.55'}
+    $invalid = Invoke-WebRequest "$admin/api/config" @post -Body ($edit | ConvertTo-Json -Depth 6) -WebSession $session -SkipHttpErrorCheck
+    if ($invalid.StatusCode -ne 400) { throw 'Invalid blocking IP address families were accepted.' }
+    foreach ($mode in 'nxdomain','refused','null_ip','default','custom_ip') {
+        $edit.blocking = @{mode=$mode;ttl=37;ipv4='192.0.2.55';ipv6='2001:db8::55'}
+        Invoke-RestMethod "$admin/api/config" @post -Body ($edit | ConvertTo-Json -Depth 6) -WebSession $session | Out-Null
+        $referenceEdit = @{blocking_mode=$mode;blocking_ipv4=$edit.blocking.ipv4;blocking_ipv6=$edit.blocking.ipv6;
+            blocked_response_ttl=$edit.blocking.ttl}
+        Invoke-RestMethod 'http://127.0.0.1:15680/control/dns_config' -Method Post -ContentType 'application/json' -Body ($referenceEdit | ConvertTo-Json) | Out-Null
+        for ($attempt=0; $attempt -lt 40; $attempt++) {
+            $configStatus = Invoke-RestMethod "$admin/api/config" -WebSession $session
+            if ($configStatus.status.message -eq 'Applied' -and $configStatus.settings.blocking.mode -ceq $mode -and
+                $configStatus.settings.blocking.ttl -eq 37) { break }
+            Start-Sleep -Milliseconds 100
+        }
+        if ($attempt -ge 40) { throw "Blocking response settings did not apply: $mode" }
+        $cases = $modeCases + @(@{Domain='hosts-address.parity.example';Type=1},@{Domain='hosts-address.parity.example';Type=28})
+        if ($mode -eq 'default') {
+            $cases += @(
+                @{Domain='hosts-address.parity.example';Type=65},
+                @{Domain='hosts-address.parity.example';Type=16},
+                @{Domain='hosts-second.parity.example';Type=1},
+                @{Domain='hosts-second.parity.example';Type=28},
+                @{Domain='hosts-v6-only.parity.example';Type=1},
+                @{Domain='hosts-v6-only.parity.example';Type=28},
+                @{Domain='Hosts-Address.parity.example';Type=1},
+                @{Domain='child.hosts-address.parity.example';Type=1},
+                @{Domain='hosts-exempt.parity.example';Type=1},
+                @{Domain='hosts-rewrite.parity.example';Type=1;RewriteAddress='192.0.2.34'},
+                @{Domain='hosts-overlap.parity.example';Type=1},
+                @{Domain='hosts-important.parity.example';Type=1},
+                @{Domain='hosts-target-answer.parity.example';Type=1}
+            )
+        }
+        if ($mode -eq 'custom_ip') {
+            $cases += @(
+                @{Domain='rewrite.parity.example';Type=1},
+                @{Domain='rewrite.parity.example';Type=28},
+                @{Domain='rewrite-txt.parity.example';Type=16},
+                @{Domain='rewrite-mx.parity.example';Type=15},
+                @{Domain='_rewrite._tcp.parity.example';Type=33},
+                @{Domain='7.113.0.203.in-addr.arpa';Type=12},
+                @{Domain='rewrite-https.parity.example';Type=65},
+                @{Domain='rewrite-svcb.parity.example';Type=64},
+                @{Domain='alias-full.parity.example';Type=1},
+                @{Domain='alias-full.parity.example';Type=28},
+                @{Domain='alias-chain.parity.example';Type=1},
+                @{Domain='hint-rewrite.parity.example';Type=65},
+                @{Domain='empty.parity.example';Type=1},
+                @{Domain='refused.parity.example';Type=1}
+            )
+        }
+        foreach ($case in $cases) {
+            $source = if ($case.Source) { $case.Source } else { '127.0.0.1' }
+            foreach ($transport in 'UDP','TCP') {
+                $tcp = $transport -eq 'TCP'
+                $referenceResult = Invoke-DnsQuery 15653 $case.Domain $case.Type $source -Tcp:$tcp -Authority
+                $resolverResult = Invoke-DnsQuery 15655 $case.Domain $case.Type $source -Tcp:$tcp -Authority
+                if ($case.RewriteAddress) {
+                    $owner = $case.Domain
+                    $address = $case.RewriteAddress
+                    if ($referenceResult -cne "0/${owner}:1:37=$address/-" -or
+                        $resolverResult -cne $referenceResult) {
+                        throw "The explicit rewrite did not override the hosts entry over $transport."
+                    }
+                }
+                $results += [pscustomobject]@{Stage="Blocking $mode $transport";Domain=$case.Domain;Type=$case.Type;Source=$source;
+                    AdGuard=$referenceResult;Resolver=$resolverResult}
+            }
+        }
+        $domain = 'block-ipv4.parity.example'
+        $expected = ($results.Where({$_.Stage -eq "Blocking $mode UDP" -and $_.Domain -eq $domain})[0].Resolver).Split('/')
+        $expected[2] = '-'
+        $null = Invoke-DnsQuery 15655 $domain 1 '127.0.0.1' -Cacheable
+        $cached = Invoke-DnsQuery 15655 $domain 1 '127.0.0.1' -Cacheable -Authority
+        if ($cached -cne ($expected -join '/')) { throw "Cached upstream block differs for ${mode}: $cached" }
+    }
+    $saved = (Get-Content -Raw (Join-Path $resolverData 'state.json') | ConvertFrom-Json).settings
+    if ($saved.blocking.Mode -cne 'custom_ip' -or $saved.blocking.Ttl -ne 37 -or
+        $saved.blocking.Ipv4 -cne '192.0.2.55' -or $saved.blocking.Ipv6 -cne '2001:db8::55') {
+        throw 'Blocking response settings were not saved.'
+    }
+    if (-not ($saved.clients | Where-Object { $_.name -eq 'Rules bypassed' -and $_.bypassFilterRules })) {
+        throw 'The client filtering setting was not saved.'
+    }
+    if ($saved.safeSearchProviders.Count -ne 7 -or
+        ($saved.clients | Where-Object name -eq 'Rules bypassed').safeSearchProviders.Count -ne 2 -or
+        $null -eq ($saved.clients | Where-Object name -eq 'Services off').safeSearchProviders) {
+        throw 'The Safe Search settings were not saved.'
+    }
+    foreach ($case in @(
+        @{Domain='www.bing.com';Type=1}, @{Domain='duckduckgo.com';Type=1},
+        @{Domain='www.ecosia.org';Type=1}, @{Domain='www.google.com';Type=1},
+        @{Domain='pixabay.com';Type=1}, @{Domain='www.yandex.ru';Type=1},
+        @{Domain='www.yandex.ru';Type=28}, @{Domain='www.yandex.ru';Type=65},
+        @{Domain='www.youtube.com';Type=1}, @{Domain='www.google.co.uk';Type=28},
+        @{Domain='www.google.com';Type=65}, @{Domain='www.google.com';Type=16},
+        @{Domain='www.google.com.other.example';Type=1},
+        @{Domain='www.google.ca';Type=1}, @{Domain='edgeservices.bing.com';Type=1},
+        @{Domain='start.duckduckgo.com';Type=1},
+        @{Domain='www.bing.com';Type=1;Source='127.0.0.4'},
+        @{Domain='www.bing.com';Type=1;Source='127.0.0.5'},
+        @{Domain='www.google.com';Type=1;Source='127.0.0.5'},
+        @{Domain='www.youtube.com';Type=1;Source='127.0.0.5'}
+    )) {
+        $source = $case.Source ?? '127.0.0.1'
+        foreach ($transport in 'UDP','TCP') {
+            $tcp = $transport -eq 'TCP'
+            $results += [pscustomobject]@{Stage="Safe Search $transport";Domain=$case.Domain;Type=$case.Type;Source=$source;
+                AdGuard=(Invoke-DnsQuery 15653 $case.Domain $case.Type $source -Tcp:$tcp);
+                Resolver=(Invoke-DnsQuery 15655 $case.Domain $case.Type $source -Tcp:$tcp)}
+        }
+    }
+    foreach ($domain in 'blocked.parity.example','important.parity.example','block-ipv4.parity.example',
+        'rewrite.parity.example','alias-full.parity.example','youtube.com') {
+        foreach ($transport in 'UDP','TCP') {
+            $tcp = $transport -eq 'TCP'
+            $source = '127.0.0.5'
+            $results += [pscustomobject]@{Stage="Client rules bypassed $transport";Domain=$domain;Type=1;Source=$source;
+                AdGuard=(Invoke-DnsQuery 15653 $domain 1 $source -Tcp:$tcp);
+                Resolver=(Invoke-DnsQuery 15655 $domain 1 $source -Tcp:$tcp)}
+        }
+    }
+    $domain = 'block-ipv4.parity.example'
+    $bypassed = Invoke-DnsQuery 15655 $domain 1 '127.0.0.5' -Cacheable
+    $filtered = Invoke-DnsQuery 15655 $domain 1 '127.0.0.1' -Cacheable
+    if ($bypassed -notmatch '=192\.0\.2\.77/-$' -or $filtered -cne "0/${domain}:1:37=192.0.2.55/-") {
+        throw "Clients received incorrect answers from the shared DNS cache: $bypassed, $filtered"
+    }
+    $pauseUrl = "$admin/api/filtering-pause"
+    $referencePause = 'http://127.0.0.1:15680/control/protection'
+    $unauthorized = Invoke-WebRequest $pauseUrl @post -Body '{"seconds":300}' -SkipHttpErrorCheck
+    if ($unauthorized.StatusCode -ne 401) { throw 'Unauthenticated filtering pause was accepted.' }
+    $invalid = Invoke-WebRequest $pauseUrl @post -Body '{"seconds":301}' -WebSession $session -SkipHttpErrorCheck
+    if ($invalid.StatusCode -ne 400) { throw 'A filtering pause over 300 seconds was accepted.' }
+    Invoke-RestMethod $pauseUrl @post -Body '{"seconds":300}' -WebSession $session | Out-Null
+    $state = Invoke-RestMethod "$admin/api/config" -WebSession $session
+    if ($state.filteringPauseSeconds -notin 299,300) { throw 'The filtering pause was not visible in the dashboard state.' }
+    Invoke-RestMethod $referencePause -Method Post -ContentType 'application/json' -Body '{"enabled":false,"duration":300000}' | Out-Null
+    foreach ($case in @(
+        @{Domain='blocked.parity.example';Source='127.0.0.1'},
+        @{Domain='important.parity.example';Source='127.0.0.1'},
+        @{Domain='youtube.com';Source=$serviceSources.youtube},
+        @{Domain='block-ipv4.parity.example';Source='127.0.0.1'},
+        @{Domain='rewrite.parity.example';Source='127.0.0.1'},
+        @{Domain='alias-full.parity.example';Source='127.0.0.1'},
+        @{Domain='negative.parity.example';Source='127.0.0.1'},
+        @{Domain='www.google.com';Source='127.0.0.1'}
+    )) {
+        foreach ($transport in 'UDP','TCP') {
+            $tcp = $transport -eq 'TCP'
+            $results += [pscustomobject]@{Stage="Filtering paused $transport";Domain=$case.Domain;Type=1;Source=$case.Source;
+                AdGuard=(Invoke-DnsQuery 15653 $case.Domain 1 $case.Source -Tcp:$tcp);
+                Resolver=(Invoke-DnsQuery 15655 $case.Domain 1 $case.Source -Tcp:$tcp)}
+        }
+    }
+    $domain = 'block-ipv4.parity.example'
+    $cached = Invoke-DnsQuery 15655 $domain 1 '127.0.0.1' -Cacheable
+    if ($cached -notmatch '=192\.0\.2\.77/-$') { throw "The pause did not restore the cached upstream answer: $cached" }
+    Invoke-RestMethod $pauseUrl @post -Body '{"seconds":0}' -WebSession $session | Out-Null
+    Invoke-RestMethod $referencePause -Method Post -ContentType 'application/json' -Body '{"enabled":true}' | Out-Null
+    $cached = Invoke-DnsQuery 15655 $domain 1 '127.0.0.1' -Cacheable
+    if ($cached -cne "0/${domain}:1:37=192.0.2.55/-") { throw "The cached upstream answer bypassed filtering after resume: $cached" }
+    Invoke-RestMethod $pauseUrl @post -Body '{"seconds":2}' -WebSession $session | Out-Null
+    $domain = 'blocked.parity.example'
+    $unfiltered = Invoke-DnsQuery 15655 $domain 1 '127.0.0.1'
+    if ($unfiltered -cne "0/${domain}:1:60=192.0.2.1/$domain") { throw 'The timed pause did not take effect.' }
+    Start-Sleep -Milliseconds 2200
+    $state = Invoke-RestMethod "$admin/api/config" -WebSession $session
+    $afterExpiry = Invoke-DnsQuery 15655 $domain 1 '127.0.0.1'
+    if ($state.filteringPauseSeconds -ne 0 -or $afterExpiry -cne "0/${domain}:1:37=192.0.2.55/-") {
+        throw 'Filtering did not resume automatically.'
+    }
+    $rewriteUrl = "$admin/api/rewrites"
+    $rewrite = @{hostname='rewrite.parity.example';destination='192.0.2.144'}
+    $body = @{after=$rewrite} | ConvertTo-Json
+    $unauthorized = Invoke-WebRequest $rewriteUrl @post -Body $body -SkipHttpErrorCheck
+    if ($unauthorized.StatusCode -ne 401) { throw 'An unauthenticated rewrite was accepted.' }
+    $referenceRewrites = 'http://127.0.0.1:15680/control/rewrite'
+    foreach ($entry in @($rewrite,
+        @{hostname='dashboard-v6.parity.example';destination='2001:db8::144'},
+        @{hostname='dashboard-alias.parity.example';destination='dashboard-target.parity.example'})) {
+        Invoke-RestMethod "$referenceRewrites/add" -Method Post -ContentType 'application/json' -Body (
+            @{domain=$entry.hostname;answer=$entry.destination} | ConvertTo-Json) | Out-Null
+        Invoke-RestMethod $rewriteUrl @post -Body (@{after=$entry} | ConvertTo-Json) -WebSession $session | Out-Null
+    }
+    $changed = @{hostname=$rewrite.hostname;destination='192.0.2.145'}
+    Invoke-RestMethod "$referenceRewrites/update" -Method Put -ContentType 'application/json' -Body (
+        @{target=@{domain=$rewrite.hostname;answer=$rewrite.destination};
+            update=@{domain=$changed.hostname;answer=$changed.destination}} | ConvertTo-Json) | Out-Null
+    Invoke-RestMethod $rewriteUrl @post -Body (@{before=$rewrite;after=$changed} | ConvertTo-Json) -WebSession $session | Out-Null
+    $stale = Invoke-WebRequest $rewriteUrl @post -Body (@{before=$rewrite} | ConvertTo-Json) -WebSession $session -SkipHttpErrorCheck
+    if ($stale.StatusCode -ne 409) { throw 'A stale rewrite deletion was accepted.' }
+    $state = Invoke-RestMethod "$admin/api/config" -WebSession $session
+    $saved = Get-Content -Raw (Join-Path $resolverData 'state.json') | ConvertFrom-Json
+    if ($state.rewrites.Count -ne 3 -or $saved.rewrites.Count -ne 3 -or $state.status.message -ne 'Applied') {
+        throw 'Rewrites were not persisted independently of list refresh.'
+    }
+    foreach ($case in @(
+        @{Domain=$changed.hostname;Type=1;Source='127.0.0.1'},
+        @{Domain=$changed.hostname;Type=1;Source='127.0.0.5'},
+        @{Domain='dashboard-v6.parity.example';Type=28;Source='127.0.0.1'},
+        @{Domain='dashboard-alias.parity.example';Type=1;Source='127.0.0.1'}
+    )) {
+        foreach ($transport in 'UDP','TCP') {
+            $tcp = $transport -eq 'TCP'
+            $results += [pscustomobject]@{Stage="Dashboard rewrites $transport";Domain=$case.Domain;Type=$case.Type;Source=$case.Source;
+                AdGuard=(Invoke-DnsQuery 15653 $case.Domain $case.Type $case.Source -Tcp:$tcp);
+                Resolver=(Invoke-DnsQuery 15655 $case.Domain $case.Type $case.Source -Tcp:$tcp)}
+        }
+    }
+    $result = Invoke-DnsQuery 15655 $changed.hostname 1 '127.0.0.1'
+    if ($result -notmatch '=192\.0\.2\.145/-$') { throw 'The dashboard rewrite did not override the custom rule.' }
+    Invoke-RestMethod $rewriteUrl @post -Body (@{before=$changed} | ConvertTo-Json) -WebSession $session | Out-Null
+    $result = Invoke-DnsQuery 15655 $changed.hostname 1 '127.0.0.1'
+    $original = ($results | Where-Object { $_.Domain -eq $changed.hostname -and $_.Stage -eq 'Filtering paused UDP' })[0].Resolver
+    if ($result -cne $original) { throw 'Deleting the dashboard rewrite did not restore the custom rule.' }
+    $invalidRewrite = Invoke-WebRequest $rewriteUrl @post -WebSession $session -SkipHttpErrorCheck -Body (
+        @{after=@{hostname='bad.*.parity.example';destination='192.0.2.201'}} | ConvertTo-Json)
+    if ($invalidRewrite.StatusCode -ne 400) { throw 'A wildcard outside the first label was accepted.' }
+    foreach ($entry in @(
+        @{hostname='*.wild-local.parity.example';destination='192.0.2.201'},
+        @{hostname='*.lab.wild-local.parity.example';destination='192.0.2.202'},
+        @{hostname='nas.wild-local.parity.example';destination='192.0.2.203'},
+        @{hostname='*.wild-local.parity.example';destination='2001:db8::201'},
+        @{hostname='*.alias-local.parity.example';destination='target.alias-local.parity.example'}
+    )) {
+        Invoke-RestMethod "$referenceRewrites/add" -Method Post -ContentType 'application/json' -Body (
+            @{domain=$entry.hostname;answer=$entry.destination} | ConvertTo-Json) | Out-Null
+        Invoke-RestMethod $rewriteUrl @post -Body (@{after=$entry} | ConvertTo-Json) -WebSession $session | Out-Null
+    }
+    foreach ($case in @(
+        @{Domain='tv.wild-local.parity.example';Type=1;Expected='192.0.2.201'},
+        @{Domain='deep.tv.wild-local.parity.example';Type=1;Expected='192.0.2.201'},
+        @{Domain='tv.lab.wild-local.parity.example';Type=1;Expected='192.0.2.202'},
+        @{Domain='nas.wild-local.parity.example';Type=1;Expected='192.0.2.203'},
+        @{Domain='tv.wild-local.parity.example';Type=28;Expected='2001:db8::201'},
+        @{Domain='wild-local.parity.example';Type=1;Expected='192.0.2.1'},
+        @{Domain='notwild-local.parity.example';Type=1;Expected='192.0.2.1'},
+        @{Domain='tv.wild-local.parity.example';Type=1;Expected='192.0.2.1';Source='127.0.0.5'},
+        @{Domain='tv.alias-local.parity.example';Type=1;Expected='target.alias-local.parity.example'},
+        @{Domain='target.alias-local.parity.example';Type=1;Expected='192.0.2.1'}
+    )) {
+        $source = $case.Source ?? '127.0.0.1'
+        foreach ($transport in 'UDP','TCP') {
+            $tcp = $transport -eq 'TCP'
+            $actual = Invoke-DnsQuery 15655 $case.Domain $case.Type $source -Tcp:$tcp
+            if ($actual -notmatch ('=' + [regex]::Escape($case.Expected) + '[/,]')) {
+                throw "Unexpected wildcard answer for $($case.Domain) over ${transport}: $actual"
+            }
+            $results += [pscustomobject]@{Stage="Wildcard local rewrites $transport";Domain=$case.Domain;Type=$case.Type;Source=$source;
+                AdGuard=(Invoke-DnsQuery 15653 $case.Domain $case.Type $source -Tcp:$tcp);Resolver=$actual}
+        }
+    }
+    $query = Get-QueryDetails 'dashboard-v6.parity.example' '127.0.0.1'
+    if ($query.reason.source -cne 'DNS rewrites' -or
+        $query.reason.rule -cne 'dashboard-v6.parity.example -> 2001:db8::144') {
+        throw 'The local rewrite did not appear in query details.'
+    }
+    $edit.customRules = '||192.0.2.77^'
+    Invoke-RestMethod "$admin/api/config" @post -Body ($edit | ConvertTo-Json -Depth 6) -WebSession $session | Out-Null
+    for ($attempt=0; $attempt -lt 40; $attempt++) {
+        $state = Invoke-RestMethod "$admin/api/config" -WebSession $session
+        if ($state.settings.customRules -eq $edit.customRules -and $state.status.message -eq 'Applied') { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if ($attempt -ge 40) { throw 'The cache diagnostics fixture did not apply.' }
+    $domain = 'block-ipv4.parity.example'
+    $null = Invoke-DnsQuery 15655 $domain 1 '127.0.0.1' -Cacheable
+    $cached = Invoke-DnsQuery 15655 $domain 1 '127.0.0.1' -Cacheable
+    $query = Get-QueryDetails $domain '127.0.0.1'
+    if ($cached -notmatch '/-$' -or $query.reason.answer -cne '192.0.2.77' -or $query.reason.rule -cne '||192.0.2.77^') {
+        throw 'The cached upstream block lost its query details.'
+    }
+    $native = @{Method='Post';Headers=@{Origin=$admin};ContentType='application/x-www-form-urlencoded'}
+    $signInPage = Invoke-WebRequest "$admin/"
+    if ($signInPage.Content -notmatch 'action="/dashboard/sign-in"' -or $signInPage.Content -match '<script>') {
+        throw 'The server-rendered login page was not available with JavaScript off.'
+    }
+    $foreign = Invoke-WebRequest "$admin/dashboard/sign-in" -Method Post -ContentType 'application/x-www-form-urlencoded' `
+        -Headers @{Origin='http://192.0.2.80'} -Body @{password=$credentials.password;initialize='0'} -SkipHttpErrorCheck
+    if ($foreign.StatusCode -ne 403) { throw 'A cross-origin form submission was accepted.' }
+    $overviewResponse = Invoke-WebRequest "$admin/dashboard/sign-in" @native -Body @{password=$credentials.password;initialize='0'} -SessionVariable browser
+    if ($overviewResponse.Content -notmatch 'Recorded queries' -or $overviewResponse.Content -notmatch 'Check a domain') {
+        throw 'Native form sign-in did not open the overview.'
+    }
+    foreach ($section in 'overview','queries','filtering','clients','settings') {
+        $page = Invoke-WebRequest "$admin/dashboard/$section" -WebSession $browser
+        if ($page.Content -notmatch ('href="/dashboard/' + $section + '"\s+aria-current="page"') -or
+            $page.Content -notmatch 'href="/dashboard.css"') { throw "Dashboard navigation failed for $section." }
+        if ($section -notin 'overview','queries' -and $page.Content -match '<script>') {
+            throw "The $section page should work without scripts."
+        }
+    }
+    $css = Invoke-WebRequest "$admin/dashboard.css"
+    if ($css.Content -notmatch 'grid-template-areas' -or $css.Headers.'Content-Type' -notmatch 'text/css') {
+        throw 'The embedded dashboard stylesheet was not served.'
+    }
+    $logPage = Invoke-WebRequest "$admin/dashboard/queries" -WebSession $browser
+    if ($logPage.Content -notmatch '<summary>Blocked by upstream answer</summary>' -or
+        $logPage.Content -notmatch '<code>192\.0\.2\.77</code>') { throw 'Query evidence was not rendered on the server.' }
+    $null = Invoke-WebRequest "$admin/dashboard/filtering/rewrite" @native -WebSession $browser -Body @{
+        operation='save';hostname='native-form.parity.example';destination='192.0.2.210'}
+    $probePage = Invoke-WebRequest "$admin/dashboard/overview/check" @native -WebSession $browser -Body @{
+        domain='native-form.parity.example';client='127.0.0.1';type='1'}
+    if ($probePage.Content -notmatch 'Rewritten &middot; NOERROR' -or $probePage.Content -notmatch '192\.0\.2\.210' -or
+        $probePage.Content -notmatch 'native-form\.parity\.example</span> <span class="tag">Dashboard check</span>') {
+        throw 'The server-rendered domain check did not use the rewrite entered through the HTML form.'
+    }
+    $null = Invoke-WebRequest "$admin/dashboard/filtering/rewrite" @native -WebSession $browser -Body @{
+        operation='delete';'previous-host'='native-form.parity.example';'previous-destination'='192.0.2.210'}
+    $null = Invoke-WebRequest "$admin/dashboard/clients/save" @native -WebSession $browser -Body @{
+        operation='save';name='Native client';addresses='127.0.1.22';'rules-mode'='bypass';'safe-mode'='custom';
+        'service-mode'='custom';service='YouTube';timezone='UTC';'pause-1'='09:30-15:00'}
+    $null = Invoke-WebRequest "$admin/dashboard/settings/save" @native -WebSession $browser -Body @{
+        upstream='127.0.0.1:15654';mode='nxdomain';ttl='19';provider='Google'}
+    for ($attempt=0; $attempt -lt 40; $attempt++) {
+        $dashboardState = Invoke-RestMethod "$admin/api/config" -WebSession $browser
+        if ($dashboardState.settings.blocking.ttl -eq 19) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    $nativeClient = $dashboardState.settings.clients | Where-Object name -eq 'Native client'
+    if ($attempt -ge 40 -or !$nativeClient.bypassFilterRules -or $nativeClient.servicePolicy.pauses[0].start -ne 570 -or
+        $dashboardState.settings.customRules -cne $edit.customRules) { throw 'A native settings save lost an unrelated setting.' }
+    $null = Invoke-WebRequest "$admin/dashboard/sign-out" @native -WebSession $browser
+    $activity = Invoke-WebRequest "$admin/dashboard/overview/activity" -WebSession $browser -SkipHttpErrorCheck
+    if ($activity.StatusCode -ne 401) { throw 'A signed-out session could still see dashboard activity.' }
     $results | Format-Table
     $results | Export-Csv -NoTypeInformation (Join-Path $run 'results.csv')
     Write-Host "Results: $run"
@@ -857,6 +1443,7 @@ try {
     }
 }
 finally {
+    $upstreamTcp.Stop()
     $upstream.Dispose()
     foreach ($process in $processes) {
         if (!$process.HasExited) { Stop-Process -Id $process.Id }

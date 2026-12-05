@@ -2,8 +2,10 @@ using System.Net;
 
 internal static class ResponseFilter
 {
-    public static bool Blocks(DomainFilter filter, ReadOnlySpan<byte> message, int offset, ClientIdentity client)
+    public static bool Blocks(DomainFilter filter, ReadOnlySpan<byte> message, int offset, ClientIdentity client,
+        bool capture, out QueryReason? reason)
     {
+        reason = null;
         int count = DnsPacket.U16(message[6..]);
         Span<byte> wire = stackalloc byte[255];
         Span<char> name = stackalloc char[253];
@@ -29,7 +31,7 @@ internal static class ResponseFilter
                     if (length > 1 && target == next)
                     {
                         int nameLength = CopyName(wire[..length], name);
-                        if (nameLength > 0 && filter.Decide(name[..nameLength], 5, client) == DomainFilter.Action.Block)
+                        if (nameLength > 0 && BlocksValue(filter, name[..nameLength], 5, client, capture, "CNAME", out reason))
                             return true;
                     }
                 }
@@ -38,9 +40,9 @@ internal static class ResponseFilter
                     ReadOnlySpan<byte> data = message.Slice(offset, size);
                     bool blocked = type switch
                     {
-                        1 when size == 4 => BlocksAddress(filter, data, name, type, client),
-                        28 when size == 16 => BlocksAddress(filter, data, name, type, client),
-                        65 => BlocksHttpsHints(filter, data, name, client),
+                        1 when size == 4 => BlocksAddress(filter, data, name, type, client, capture, "IPv4 address", out reason),
+                        28 when size == 16 => BlocksAddress(filter, data, name, type, client, capture, "IPv6 address", out reason),
+                        65 => BlocksHttpsHints(filter, data, name, client, capture, out reason),
                         _ => false
                     };
                     if (blocked)
@@ -52,8 +54,10 @@ internal static class ResponseFilter
         return false;
     }
 
-    private static bool BlocksHttpsHints(DomainFilter filter, ReadOnlySpan<byte> data, Span<char> name, ClientIdentity client)
+    private static bool BlocksHttpsHints(DomainFilter filter, ReadOnlySpan<byte> data, Span<char> name, ClientIdentity client,
+        bool capture, out QueryReason? reason)
     {
+        reason = null;
         // TargetName is an uncompressed DNS name between the priority and SvcParams.
         int offset = 2;
         if (!DnsPacket.SkipUncompressedName(data, ref offset))
@@ -73,7 +77,8 @@ internal static class ResponseFilter
                 int end = offset + length;
                 for (int address = offset; address < end; address += width)
                 {
-                    if (BlocksAddress(filter, data.Slice(address, width), name, 65, client))
+                    if (BlocksAddress(filter, data.Slice(address, width), name, 65, client, capture,
+                        width == 4 ? "HTTPS IPv4 hint" : "HTTPS IPv6 hint", out reason))
                         return true;
                 }
             }
@@ -82,10 +87,23 @@ internal static class ResponseFilter
         return false;
     }
 
-    private static bool BlocksAddress(DomainFilter filter, ReadOnlySpan<byte> address, Span<char> name, ushort type, ClientIdentity client)
+    private static bool BlocksAddress(DomainFilter filter, ReadOnlySpan<byte> address, Span<char> name, ushort type,
+        ClientIdentity client, bool capture, string answerType, out QueryReason? reason)
     {
         int length = address.Length == 4 ? FormatIpv4(address, name) : FormatIpv6(address, name);
-        return filter.Decide(name[..length], type, client) == DomainFilter.Action.Block;
+        return BlocksValue(filter, name[..length], type, client, capture, answerType, out reason);
+    }
+
+    private static bool BlocksValue(DomainFilter filter, ReadOnlySpan<char> value, ushort type, ClientIdentity client,
+        bool capture, string answerType, out QueryReason? reason)
+    {
+        reason = null;
+        if (filter.IsAllowlisted(value, type, client, out _) ||
+            filter.Decide(value, type, client, out _, out RuleOrigin? origin) != DomainFilter.Action.Block)
+            return false;
+        if (capture && origin is not null)
+            reason = new QueryReason(origin.Source, origin.Text, new string(value), answerType);
+        return true;
     }
 
     private static int CopyName(ReadOnlySpan<byte> wire, Span<char> name)

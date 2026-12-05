@@ -12,7 +12,7 @@ pwsh -NoProfile -File outputs/DnsResolver/Run.ps1 -Workspace . -Seconds 2 -Worke
 
 The runner uses the existing `work/inputs/filter.txt` snapshot, listens on port 15353, and forwards to the harness upstream on IPv4 loopback port 15354. It builds both projects in Release, checks DNS replies and forwarding counts, and stops the resolver on exit. The workload measures IPv4 UDP; the TCP and IPv6 paths were checked separately.
 
-The filter supports bare exact-domain entries, `||domain^` suffix rules, `@@||domain^` suffix exceptions, and hosts-format entries as exact-domain blocks. Exceptions take precedence, and blocked requests receive NXDOMAIN. Unsupported lines are counted at startup. The positive-response cache holds up to 16,384 entries and ages record TTLs on reads. The prototype caches standard queries with replies up to 512 bytes and forwards other supported queries without caching.
+The filter supports bare exact-domain entries, `||domain^` suffix rules, `@@||domain^` suffix exceptions, and hosts-format entries as exact-domain blocks. Exceptions take precedence. Unsupported lines are counted at startup. The positive-response cache holds up to 16,384 entries and ages record TTLs on reads. The prototype caches standard queries with replies up to 512 bytes and forwards other supported queries without caching.
 
 The original prototype benchmark used loopback and omitted query logging. The service routes UDP cache misses to a bounded forwarding queue and records recent decisions in memory. TCP forwarding still holds a connection worker while waiting for its upstream reply. Full AdGuard Home rule parity is a later milestone.
 
@@ -49,6 +49,24 @@ The service executable and bundled .NET runtime run from that directory. The ser
 
 The dashboard accepts an upstream IP and port, HTTPS list URLs, and custom rules. Apply queues a background download and compile. A failed update leaves the last working configuration and rules active. Recent queries are held in memory. Edit `data/listeners.json` and restart the service to change the bind addresses or ports. Use `data/startup-error.txt` to diagnose a service startup failure, including a DNS port conflict.
 
+In **Filtering > Filter lists**, enter an HTTPS URL, choose **Blocklist** or **Allowlist**, and select **Add list**. Each list has its own refresh, enable or disable, and remove controls. A failed refresh keeps the last successful copy and its update time. Saving other settings uses the stored copies. Up to eight lists can be configured.
+
+On refresh failure, the list row shows the exception messages. Select **View refresh log** to read the full exception from the latest failure. The same log is in `data/filter-list-error.log` beside the resolver executable.
+
+Set the **Auto-refresh interval** to 1 to 168 hours to refresh enabled lists on a schedule. The default, 0, keeps refresh manual. Each list's interval starts from its most recent refresh attempt, including failures. A failed attempt leaves the previous copy and its successful update time intact.
+
+A matching allowlist domain or rule takes precedence over blocks, blocked services, and custom rewrite rules. Dedicated DNS rewrites run first. A plain domain matches that name only. Use an AdGuard-style rule such as `@@||example.com^` to include subdomains.
+
+Use **Pause filtering for 5 minutes** to temporarily bypass filtering rules, blocked services, and upstream answer filtering across the network. Explicit DNS rewrites still apply. **Resume filtering** ends the pause early. Filtering also resumes automatically when the timer expires or when the resolver restarts. The pause takes effect immediately without refreshing lists.
+
+In **Query log** or **Overview > Recent queries**, expand a decision to see its source and a matching rule. For a block caused by an upstream answer, the details also show the CNAME target, IP address, or HTTPS address hint that matched. Bypassed queries show the client setting or filtering pause that applied.
+
+Overview statistics summarize the retained query log, and the activity chart shows retained queries from the last hour. Dashboard navigation and forms work without JavaScript. JavaScript refreshes the activity chart and query rows while those pages are open.
+
+In **Overview > Check a domain**, choose a record type and optionally enter a client IP. Leave the client blank to use the dashboard connection's IP address. The check uses live resolution with that client's settings and reports the DNS response, answer count, and available decision details. Recent queries and the query log label the entry **Dashboard check**. These entries bypass the shared answer cache and are excluded from traffic statistics.
+
+In Resolver settings, **DNS blocking response** applies across the network to rule blocks, blocked services, and blocked upstream answers. NXDOMAIN is the default. REFUSED returns response code 5, and the IP modes return zero or configured addresses for A and AAAA requests. **Use hosts-file addresses** returns matching addresses from hosts-format entries in custom rules or subscriptions, such as `192.0.2.10 printer.example`. Entries match the exact name, and other blocks or missing address families return zero addresses in this mode. HTTPS queries follow the selected response code and receive an empty answer in the IP modes. Other query types receive an empty answer. The TTL applies to generated address and negative authority records. A TTL of zero uses a 3600-second fallback for negative authority records. The same TTL applies to records created by explicit DNS rewrites. When a CNAME rewrite resolves its target upstream, the generated CNAME uses this setting and records from upstream keep their original TTLs.
+
 ## Hosted benchmark
 
 The self-contained Windows x64 build in foreground service mode completed 36 IPv4 UDP loopback trials with query logging enabled. The eight-client mixed workload reached a median of 79,757 queries per second at 255 microseconds p99. See [hosted-results.csv](../reports/DnsResolver/hosted-results.csv). These timings measure steady-state DNS traffic. The separate outage check held upstream replies and verified that blocked and cached UDP queries remained responsive.
@@ -71,6 +89,10 @@ The harness compares IPv4 UDP A, AAAA, and CNAME queries, including response cod
 
 ## DNS rewrites
 
+In the dashboard, open **Filtering** and choose **Add rewrite**. Enter a hostname or a wildcard such as `*.home.arpa`, and an IPv4 address, IPv6 address, or alias hostname. A wildcard covers subdomains at any depth. The base name `home.arpa` can have its own entry. For the requested record type, an exact entry wins, followed by the closest matching wildcard. Save, edit, and delete entries directly in the rewrite table.
+
+For the same hostname and record type, a dedicated rewrite takes precedence over custom filter rules. Named clients that bypass filter rules also bypass these entries.
+
 Enter these rules under Custom filter rules or include them in a filter subscription.
 
 ```text
@@ -92,7 +114,7 @@ Use `DnsBaseline/Run-RewriteBenchmark.ps1` with the published resolver executabl
 
 ## Upstream-answer filtering
 
-The resolver checks CNAME targets and IPv4 and IPv6 addresses in upstream answer records. A match returns NXDOMAIN for the original question and appears in the query log as Blocked by upstream answer. An allowlist rule matching the original question or an explicit rewrite bypasses this check. Use existing block and exception rules, for example `||tracker.example^`, `||192.0.2.77^`, or `||2001:db8::77^`.
+The resolver checks CNAME targets and IPv4 and IPv6 addresses in upstream answer records. A match uses the configured blocking response for the original question and appears in the query log as Blocked by upstream answer. An allowlist rule matching the original question or an explicit rewrite bypasses this check. Use existing block and exception rules, for example `||tracker.example^`, `||192.0.2.77^`, or `||2001:db8::77^`.
 
 Cached replies keep their original upstream answers and reuse a filtering decision for the current rule snapshot. After a rule update, a cached answer is checked against the new rules before it is used.
 
@@ -126,6 +148,16 @@ Use `$client` on a suffix block or allowlist exception to match the source addre
 The source IP is the address visible to the resolver. If a router forwards DNS on behalf of clients, a rule sees the forwarding router's IP. Named clients, MAC addresses, and tags are outside this slice. Client-specific decisions apply to upstream answers as well as original questions. Devices can share the same cached upstream reply, and the resolver checks each device against its own applicable rules before sending it.
 
 ### Named clients
+
+Set **DNS filter rules** to **Bypass rules and rewrites** to skip filter lists, custom rules, rewrites, and filtering of upstream answers for that client. The client's **Service blocking** setting still applies. New clients use the network settings by default.
+
+### Safe Search
+
+Under **Network-wide Safe Search**, select the providers you want to enforce. All providers start off. A named client can inherit the network selections or choose its own. Choosing no providers for a client turns Safe Search off for that client.
+
+Safe Search uses DNS to direct supported provider hostnames to their filtered endpoints. YouTube uses Moderate Restricted Mode. Custom rules, rewrites, and blocked services take precedence when they match. The network-wide filtering pause also pauses Safe Search.
+
+The hostname mappings are based on the [AdGuard Home v1.0.0 Safe Search catalog](https://github.com/AdguardTeam/AdGuardHome/tree/v1.0.0/internal/filtering/safesearch/rules).
 
 In the dashboard, choose **Add client**, enter a name and one or more comma-separated IP addresses or CIDR ranges, then apply settings. The query log shows the registered name alongside the source IP.
 

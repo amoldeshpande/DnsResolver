@@ -27,9 +27,9 @@ internal sealed class ClientServices
         zone = policy.Pauses.Length == 0 ? null : timeZone;
     }
 
-    public bool Blocks(ReadOnlySpan<char> name, TimeProvider clock)
+    public bool Blocks(ReadOnlySpan<char> name, TimeProvider clock, out RuleOrigin? origin)
     {
-        return domains.Matches(name) && (zone is null || !IsPaused(clock.GetUtcNow()));
+        return domains.Matches(name, out origin) && (zone is null || !IsPaused(clock.GetUtcNow()));
     }
 
     private bool IsPaused(DateTimeOffset instant)

@@ -1,270 +1,409 @@
+using System.Net;
+using System.Text;
+using System.Text.Encodings.Web;
+
 internal static class Dashboard
 {
-    public const string Page = """
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DNS Filter</title>
-<style>
-  :root {color-scheme: light dark; font-family: system-ui,sans-serif}
-  body {max-width: 56rem; margin: 3rem auto; padding: 0 1rem}
-  h1 {margin-bottom: 2rem} h2 {font-size: 1.15rem}
-  label {display:block; margin: 1rem 0 .25rem}
-  input,textarea,button {font:inherit; padding:.5rem}
-  input,textarea {box-sizing:border-box; width:100%}
-  textarea {min-height:5rem} button {margin-top:1rem; cursor:pointer}
-  #login {max-width:27rem}
-  section {margin-bottom:2rem}
-  table {width:100%; border-collapse:collapse; overflow-wrap:anywhere}
-  th,td {padding:.5rem; text-align:left; border-bottom:1px solid gray}
-  #clients fieldset {margin:1rem 0; padding:0 1rem 1rem}
-  #clients details {margin-top:1rem}
-  #clients summary {cursor:pointer}
-  .tags {display:flex; flex-wrap:wrap; gap:.25rem 1rem}
-  .tags label {margin:0}
-  .tags input {width:auto; margin-right:.35rem}
-  .service-choices {max-height:11rem; overflow:auto}
-  .service-choices [hidden] {display:none}
-</style>
-</head>
-<body>
-<h1>DNS Filter</h1>
-<p id="message" role="status"></p>
-<form id="login" hidden>
-  <div id="setup" hidden><label for="code">Setup code from the Windows host</label><input id="code" autocomplete="off"></div>
-  <label for="password">Admin password</label><input id="password" type="password" minlength="12" maxlength="256" required>
-  <button id="signIn">Sign in</button>
-</form>
-<main id="admin" hidden>
-  <button id="signOut" type="button">Sign out</button>
-  <section>
-    <h2>Resolver settings</h2>
-    <form id="config">
-      <label for="upstream">Upstream IP and port</label><input id="upstream" required placeholder="1.1.1.1:53">
-      <label for="subscriptions">Filter subscriptions, one HTTPS URL per line</label><textarea id="subscriptions"></textarea>
-      <h2>Network-wide blocked services</h2>
-      <div id="globalServices"></div>
-      <h2>Named clients</h2>
-      <div id="clients"></div>
-      <button id="addClient" type="button">Add client</button>
-      <label for="rules">Custom filter rules</label><textarea id="rules"></textarea>
-      <button>Apply settings and refresh lists</button>
-    </form>
-    <p id="status" role="status"></p>
-  </section>
-  <section>
-    <h2>Recent queries</h2>
-    <p id="dropped"></p>
-    <table><thead><tr><th>Time</th><th>Domain</th><th>Client</th><th>Decision</th></tr></thead><tbody id="queries"></tbody></table>
-  </section>
-</main>
-<script>
-const el = id => document.getElementById(id);
-const message = text => el('message').textContent = text;
-let needsSetup;
-let timer;
-let supportedTags = [];
-let supportedServices = [];
-const days = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
-function serviceEditor(policy) {
-  const editor = document.createElement('details');
-  editor.className = 'services';
-  const summary = document.createElement('summary');
-  summary.textContent = 'Blocked services';
-  const choices = document.createElement('div');
-  choices.className = 'service-choices';
-  const searchLabel = document.createElement('label');
-  searchLabel.textContent = 'Find a service';
-  const search = document.createElement('input');
-  search.type = 'search';
-  searchLabel.append(search);
-  for (const service of supportedServices) {
-    const label = document.createElement('label');
-    const checkbox = document.createElement('input');
-    checkbox.type = 'checkbox';
-    checkbox.value = service;
-    checkbox.checked = policy?.services.includes(service) ?? false;
-    label.append(checkbox, service);
-    choices.append(label);
-  }
-  search.oninput = () => {
-    const term = search.value.trim().toLowerCase();
-    for (const label of choices.children)
-      label.hidden = !label.textContent.toLowerCase().includes(term);
-  };
-  choices.classList.add('tags');
-  const zoneLabel = document.createElement('label');
-  zoneLabel.textContent = 'Time zone (e.g. America/Los_Angeles or UTC)';
-  const zone = document.createElement('input');
-  zone.className = 'service-zone';
-  zone.value = policy?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'UTC';
-  zoneLabel.append(zone);
-  const hint = document.createElement('p');
-  hint.textContent = 'Enter a daily pause in 24-hour time. Blank days block all day. Use 24:00 for midnight at the end of the day.';
-  editor.append(summary, searchLabel, choices, zoneLabel, hint);
-  const format = minute => String(Math.floor(minute / 60)).padStart(2,'0') + ':' + String(minute % 60).padStart(2,'0');
-  for (const [day, name] of days.entries()) {
-    const label = document.createElement('label');
-    label.textContent = name;
-    const pause = policy?.pauses.find(item => item.day === day);
-    const window = document.createElement('input');
-    window.className = 'service-pause';
-    window.placeholder = '09:00-17:00';
-    window.value = pause ? format(pause.start) + '-' + format(pause.end) : '';
-    label.append(window);
-    editor.append(label);
-  }
-  return editor;
-}
-function readServicePolicy(editor) {
-  const services = Array.from(editor.querySelectorAll('input:checked'), input => input.value);
-  if (!services.length) return null;
-  const timeZone = editor.querySelector('.service-zone').value.trim();
-  const pauses = [];
-  for (const [day, input] of Array.from(editor.querySelectorAll('.service-pause')).entries()) {
-    if (!input.value.trim()) continue;
-    const match = /^(\d{2}):([0-5]\d)\s*-\s*(\d{2}):([0-5]\d)$/.exec(input.value.trim());
-    if (!match) throw Error('Enter the ' + days[day] + ' pause as HH:MM-HH:MM.');
-    const start = Number(match[1]) * 60 + Number(match[2]);
-    const end = Number(match[3]) * 60 + Number(match[4]);
-    if (start >= end || end > 1440) throw Error('Enter a valid ' + days[day] + ' pause.');
-    pauses.push({day,start,end});
-  }
-  return {services,timeZone,pauses};
-}
-async function write(path, value) {
-  const response = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json','X-Dns-Admin':'1'}, body:JSON.stringify(value)});
-  if (!response.ok) throw Error(response.status === 401 ? 'Sign-in failed or expired.' : response.status === 429 ? 'Too many attempts. Try again in a minute.' : (await response.text()).slice(0,250));
-}
-function addClient(client) {
-  const row = document.createElement('fieldset');
-  const nameLabel = document.createElement('label');
-  nameLabel.textContent = 'Client name';
-  const name = document.createElement('input');
-  name.required = true;
-  name.value = client?.name ?? '';
-  nameLabel.append(name);
-  const addressLabel = document.createElement('label');
-  addressLabel.textContent = 'IP addresses or CIDR ranges, separated by commas';
-  const addresses = document.createElement('input');
-  addresses.required = true;
-  addresses.value = client?.addresses.join(', ') ?? '';
-  addressLabel.append(addresses);
-  const tagEditor = document.createElement('details');
-  const summary = document.createElement('summary');
-  summary.textContent = 'Tags';
-  const tags = document.createElement('div');
-  tags.className = 'tags';
-  for (const tag of supportedTags) {
-    const label = document.createElement('label');
-    const checkbox = document.createElement('input');
-    checkbox.type = 'checkbox';
-    checkbox.value = tag;
-    checkbox.checked = client?.tags?.includes(tag) ?? false;
-    label.append(checkbox, tag);
-    tags.append(label);
-  }
-  tagEditor.className = 'tag-editor';
-  tagEditor.append(summary, tags);
-  const remove = document.createElement('button');
-  remove.type = 'button';
-  remove.textContent = 'Remove client';
-  remove.onclick = () => row.remove();
-  const modeLabel = document.createElement('label');
-  modeLabel.textContent = 'Service blocking';
-  const mode = document.createElement('select');
-  mode.className = 'service-mode';
-  mode.add(new Option('Use network settings', 'global'));
-  mode.add(new Option('Use custom settings', 'custom'));
-  mode.add(new Option('Turn off for this client', 'off'));
-  mode.value = !client || client.useGlobalServices ? 'global' : client.servicePolicy ? 'custom' : 'off';
-  modeLabel.append(mode);
-  const editor = serviceEditor(client?.servicePolicy);
-  const updateMode = () => {
-    editor.hidden = mode.value !== 'custom';
-    if (!editor.hidden) editor.open = true;
-  };
-  mode.onchange = updateMode;
-  updateMode();
-  row.append(nameLabel, addressLabel, tagEditor, modeLabel, editor, remove);
-  el('clients').append(row);
-}
-async function show() {
-  clearInterval(timer);
-  needsSetup = (await (await fetch('/api/setup')).json()).needsSetup;
-  const response = await fetch('/api/config');
-  el('admin').hidden = !response.ok;
-  el('login').hidden = response.ok;
-  el('setup').hidden = !needsSetup;
-  el('signIn').textContent = needsSetup ? 'Set up administrator' : 'Sign in';
-  el('password').autocomplete = needsSetup ? 'new-password' : 'current-password';
-  if (!response.ok) return;
-  const config = await response.json();
-  const {settings} = config;
-  supportedTags = config.supportedTags;
-  supportedServices = config.supportedServices;
-  el('globalServices').replaceChildren(serviceEditor(settings.globalServicePolicy));
-  el('upstream').value = settings.upstream;
-  el('subscriptions').value = settings.subscriptions.join('\n');
-  el('rules').value = settings.customRules;
-  el('clients').replaceChildren();
-  for (const client of settings.clients ?? []) addClient(client);
-  await refresh();
-  timer = setInterval(() => refresh().catch(error => message(error.message)), 3000);
-}
-async function refresh() {
-  const [config, queries] = await Promise.all([fetch('/api/config'),fetch('/api/queries')]);
-  if (config.status === 401) return show();
-  if (!config.ok || !queries.ok) throw Error('Could not refresh the dashboard.');
-  const {status} = await config.json();
-  el('status').textContent = status.message + ' | ' + status.rules + ' active rules | ' + status.unsupported + ' unsupported lines';
-  const data = await queries.json();
-  el('dropped').textContent = data.dropped ? data.dropped + ' log entries dropped during contention.' : '';
-  const rows = data.queries.slice(0,100).map(query => {
-    const row = document.createElement('tr');
-    const client = query.clientName ? query.clientName + ' (' + query.client + ')' : query.client;
-    for (const value of [new Date(query.time).toLocaleTimeString(),query.domain,client,query.decision])
-      row.insertCell().textContent = value;
-    return row;
-  });
-  el('queries').replaceChildren(...rows);
-}
-el('login').onsubmit = async event => {
-  event.preventDefault();
-  try {
-    await write(needsSetup ? '/api/setup' : '/api/login', {code:el('code').value,password:el('password').value});
-    el('login').reset();
-    message('');
-    await show();
-  } catch (error) { message(error.message); }
-};
-el('addClient').onclick = () => addClient(null);
-el('config').onsubmit = async event => {
-  event.preventDefault();
-  try {
-    const clients = Array.from(el('clients').children,row => {
-      const [name, addresses] = row.querySelectorAll('input');
-      const tags = Array.from(row.querySelectorAll('.tag-editor input:checked'), checkbox => checkbox.value);
-      const mode = row.querySelector('.service-mode').value;
-      const servicePolicy = mode === 'custom' ? readServicePolicy(row.querySelector('.services')) : null;
-      if (mode === 'custom' && !servicePolicy) throw Error('Select a blocked service for ' + name.value.trim() + '.');
-      return {name:name.value.trim(), addresses:addresses.value.split(',').map(value => value.trim()).filter(Boolean), tags,
-        useGlobalServices:mode === 'global', servicePolicy};
-    });
-    const globalServicePolicy = readServicePolicy(el('globalServices').firstElementChild);
-    await write('/api/config', {upstream:el('upstream').value.trim(),subscriptions:el('subscriptions').value.split(/\r?\n/).map(line => line.trim()).filter(Boolean),customRules:el('rules').value,clients,globalServicePolicy});
-    message('Update queued.');
-    await refresh();
-  } catch (error) { message(error.message); }
-};
-el('signOut').onclick = async () => {
-  try { await write('/api/logout',{}); message(''); await show(); } catch (error) { message(error.message); }
-};
-show().catch(error => message(error.message));
-</script>
-</body>
-</html>
-""";
+    private static readonly (string Path, string Title)[] Pages =
+        [("overview", "Overview"), ("queries", "Query log"), ("filtering", "Filtering"), ("clients", "Clients"), ("settings", "Settings")];
+    private static readonly string[] Providers = ["Bing", "DuckDuckGo", "Ecosia", "Google", "Pixabay", "Yandex", "YouTube"];
+    private static readonly string[] Days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+    public static bool HasPage(string page) => Pages.Any(item => item.Path == page);
+    public static string Escape(string? value) => HtmlEncoder.Default.Encode(value ?? "");
+
+    public static string Login(bool setup, string? error)
+    {
+        string code = setup ? Field("Setup code from the Windows host", "code", "", "text", "required") : "";
+        string title = setup ? "Set up administrator" : "Sign in";
+        return Document(title, $"""
+            <main class="auth"><h1>DNS Filter</h1><section class="panel"><h2>{title}</h2>
+            {Notice(error, true)}
+            <form method="post" action="/dashboard/sign-in">
+            {code}<label class="field">Admin password<input name="password" type="password" required minlength="12" maxlength="256"
+            autocomplete="{(setup ? "new-password" : "current-password")}"></label>
+            <input type="hidden" name="initialize" value="{(setup ? "1" : "0")}">
+            <button class="primary">{title}</button></form></section></main>
+            """);
+    }
+
+    public static string Page(string page, ServiceState state, RecentQueries recent, string? notice, bool failed,
+        DomainCheck.Result? check, DomainCheck.Request? request, string? editor)
+    {
+        string title = Pages.First(item => item.Path == page).Title;
+        var body = new StringBuilder();
+        body.Append("""<div class="shell"><aside><p class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>DNS Filter</p><nav aria-label="Main navigation">""");
+        foreach ((string path, string label) in Pages)
+            body.Append($"""<a href="/dashboard/{path}"{(path == page ? """ aria-current="page" """ : "")}>{label}</a>""");
+        body.Append($"""
+            </nav></aside><div class="content">
+            <header class="top"><strong>DNS administration</strong>
+              <form method="post" action="/dashboard/sign-out"><button>Sign out</button></form>
+            </header><main><h1>{title}</h1>{Notice(notice, failed)}
+            """);
+        switch (page)
+        {
+            case "overview":
+                body.Append(Overview(state, recent, check, request));
+                break;
+            case "queries":
+                body.Append(Activity(page, state, recent));
+                break;
+            case "filtering":
+                body.Append(Filtering(state));
+                break;
+            case "clients":
+                body.Append(Clients(state.Settings.Clients ?? [], editor));
+                body.Append(ConfigStatus(state.UpdateStatus));
+                break;
+            case "settings":
+                body.Append(Settings(state.Settings, state.UpdateStatus));
+                break;
+        }
+        body.Append("</main></div></div>");
+        if (page is "overview" or "queries")
+            body.Append("""
+                <script>
+                const activity = document.getElementById('activity');
+                setInterval(async () => {
+                  if (document.hidden || activity.contains(document.activeElement) || activity.querySelector('details[open]')) return;
+                  try {
+                    const reply = await fetch(activity.dataset.source);
+                    if (!reply.ok || reply.redirected) return;
+                    const html = await reply.text();
+                    if (!activity.contains(document.activeElement) && !activity.querySelector('details[open]')) activity.innerHTML = html;
+                  } catch { }
+                }, 5000);
+                </script>
+                """);
+        return Document(title, body.ToString());
+    }
+
+    private static string Document(string title, string body) => $"""
+        <!doctype html><html lang="en"><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <title>{title} | DNS Filter</title><link rel="stylesheet" href="/dashboard.css"></head><body>{body}</body></html>
+        """;
+
+    private static string Overview(ServiceState state, RecentQueries recent, DomainCheck.Result? result,
+        DomainCheck.Request? request)
+    {
+        var clients = new StringBuilder();
+        foreach (ClientRegistration client in state.Settings.Clients ?? [])
+            foreach (string address in client.Addresses)
+                if (!address.Contains('/'))
+                    clients.Append($"""<option value="{Escape(address)}" label="{Escape(client.Name)}"></option>""");
+        ushort type = request?.Type ?? 1;
+        string options = Options([("1", "A (IPv4)"), ("28", "AAAA (IPv6)"), ("5", "CNAME"), ("65", "HTTPS"),
+            ("64", "SVCB"), ("15", "MX"), ("16", "TXT"), ("12", "PTR"), ("33", "SRV")], type.ToString());
+        return $"""
+            <div class="overview-layout"><section class="panel domain-check">
+            <h2>Check a domain</h2>
+            <form class="toolbar" method="post" action="/dashboard/overview/check">
+              {Field("Domain", "domain", request?.Domain, "text", """required placeholder="example.com" """)}
+              {Field("Client IP (optional)", "client", request?.Client, "text", """list="check-clients" placeholder="This device" """)}
+              <datalist id="check-clients">{clients}</datalist>
+              <label class="field">Record type<select name="type">{options}</select></label>
+              <button class="primary">Check domain</button>
+            </form>
+            {(result is null ? "" : CheckResult(result))}
+            </section>
+            {Activity("overview", state, recent)}</div>
+            """;
+    }
+
+    private static string CheckResult(DomainCheck.Result result)
+    {
+        string code = result.ResponseCode switch
+        {
+            0 => "NOERROR", 1 => "FORMERR", 2 => "SERVFAIL", 3 => "NXDOMAIN", 4 => "NOTIMP", 5 => "REFUSED",
+            _ => result.ResponseCode.ToString()
+        };
+        return $"""
+            <div class="details-box section-note"><strong>{Escape(result.Query.Decision)} &middot; {code}
+            &middot; {result.Answers} answer(s)</strong><br>{Escape(result.Query.Domain)} &middot; {Escape(Client(result.Query))}
+            {Reason(result.Query.Reason)}</div>
+            """;
+    }
+
+    private static string Activity(string page, ServiceState state, RecentQueries recent) =>
+        $"""<div id="activity" data-source="/dashboard/{page}/activity">{ActivityContent(page, state, recent)}</div>""";
+
+    public static string ActivityContent(string page, ServiceState state, RecentQueries recent)
+    {
+        RecentQueries.Query[] entries = recent.Read();
+        var body = new StringBuilder();
+        if (page == "overview")
+        {
+            int seconds = state.Resolver.FilteringPauseSeconds;
+            FilterLists.Row[] lists = state.Lists;
+            DateTimeOffset? refreshed = lists.Where(static list => list.Enabled).Max(list => list.Updated);
+            string latest = refreshed is { } time ? Time(time) : "No successful refresh";
+            body.Append($"""
+                <div class="status section-note"><div><h2>{(seconds > 0 ? $"Filtering paused ({seconds} s remaining)" : "Filtering active")}</h2>
+                <p class="muted">{lists.Count(static list => list.Enabled)} enabled lists &middot; {latest}</p></div>
+                <form method="post" action="/dashboard/overview/pause">
+                {Hidden("seconds", seconds > 0 ? "0" : "300")}<button>{(seconds > 0 ? "Resume filtering" : "Pause for 5 minutes")}</button>
+                </form></div>
+                """);
+            body.Append(Metrics(entries.Where(static query => !query.DashboardCheck).ToArray()));
+        }
+        body.Append("""<section class="panel query-table"><div class="section-head">""");
+        body.Append(page == "overview"
+            ? """<h2>Recent queries</h2><a href="/dashboard/queries">Open query log &rarr;</a>"""
+            : $"""<h2>Retained queries</h2><span class="caption">{entries.Length} entries &middot; {recent.Dropped} dropped</span>""");
+        body.Append("""
+            </div><div class="scroll"><table><thead><tr>
+            <th scope="col">Time</th><th scope="col">Domain</th><th scope="col">Client</th><th scope="col">Decision</th>
+            </tr></thead><tbody>
+            """);
+        foreach (RecentQueries.Query query in entries.Take(page == "overview" ? 8 : 1000))
+        {
+            string decision = Escape(query.Decision);
+            if (query.Reason is not null)
+                decision = $"""<details><summary>{decision}</summary><div class="details-box">{Reason(query.Reason)}</div></details>""";
+            string source = query.DashboardCheck ? """ <span class="tag">Dashboard check</span>""" : "";
+            body.Append($"""<tr><td>{Time(query.Time)}</td><td><span class="mono">{Escape(query.Domain)}</span>{source}</td><td>{Escape(Client(query))}</td><td class="details-cell">{decision}</td></tr>""");
+        }
+        if (entries.Length == 0)
+            body.Append("""<tr><td colspan="4" class="muted">No queries recorded yet.</td></tr>""");
+        body.Append("</tbody></table></div></section>");
+        return body.ToString();
+    }
+
+    private static string Metrics(RecentQueries.Query[] entries)
+    {
+        var body = new StringBuilder();
+        int blocked = entries.Count(IsBlocked);
+        int clients = entries.Select(static query => query.Client).Distinct(StringComparer.Ordinal).Count();
+        double ratio = entries.Length == 0 ? 0 : (double)blocked / entries.Length;
+        body.Append($"""
+            <dl class="metrics" aria-label="Retained DNS activity">
+            <div class="metric"><dt>Recorded queries</dt><dd>{entries.Length:N0}</dd></div>
+            <div class="metric"><dt>Blocked</dt><dd>{blocked:N0}</dd></div>
+            <div class="metric"><dt>Blocked share</dt><dd>{ratio:P1}</dd></div>
+            <div class="metric"><dt>Active clients</dt><dd>{clients:N0}</dd></div></dl>
+            <section class="panel activity-chart"><div class="section-head"><h2>DNS activity</h2>
+            <span class="caption">Retained queries in the last hour</span></div><div class="chart" role="group" aria-label="DNS queries in five-minute intervals">
+            """);
+        DateTimeOffset end = DateTimeOffset.UtcNow;
+        DateTimeOffset start = end.AddHours(-1);
+        var total = new int[12];
+        var blocks = new int[12];
+        foreach (RecentQueries.Query query in entries)
+        {
+            double elapsed = (query.Time - start).TotalMinutes;
+            if (elapsed is < 0 or >= 60)
+                continue;
+            int slot = (int)elapsed / 5;
+            total[slot]++;
+            if (IsBlocked(query))
+                blocks[slot]++;
+        }
+        int max = Math.Max(1, total.Max());
+        for (int index = 0; index < total.Length; index++)
+        {
+            int height = 100 * total[index] / max;
+            int share = total[index] == 0 ? 0 : 100 * blocks[index] / total[index];
+            string label = $"{Time(start.AddMinutes(5 * index))}: {total[index]} queries, {blocks[index]} blocked";
+            body.Append($"""<div class="bar" role="img" aria-label="{label}" title="{label}" style="--value:{height}%;--blocked:{share}%"><b></b></div>""");
+        }
+        body.Append($"""
+            </div><div class="chart-axis"><span>{Time(start)}</span><span>{Time(end)}</span></div>
+            <div class="legend"><span>Other queries</span><span>Blocked</span></div></section>
+            """);
+        return body.ToString();
+    }
+
+    private static bool IsBlocked(RecentQueries.Query query) => query.Decision.StartsWith("Blocked", StringComparison.Ordinal);
+    private static string Time(DateTimeOffset value) => value.UtcDateTime.ToString("HH:mm:ss 'UTC'", System.Globalization.CultureInfo.InvariantCulture);
+    private static string Client(RecentQueries.Query query) =>
+        query.ClientName is { } name ? $"{name} ({query.Client})" : query.Client;
+
+    private static string Reason(QueryReason? reason) => reason is null ? "" : $"""
+        <div><strong>{Escape(reason.Source)}</strong></div>
+        {(reason.Rule is null ? "" : $"<div><code>{Escape(reason.Rule)}</code></div>")}
+        {(reason.Answer is null ? "" : $"<div>{Escape(reason.AnswerType)} <code>{Escape(reason.Answer)}</code></div>")}
+        """;
+
+    private static string Filtering(ServiceState state)
+    {
+        var body = new StringBuilder();
+        string disabled = state.ListsBusy ? " disabled" : "";
+        body.Append($"""
+            <section class="panel"><div class="section-head"><h2>Filter lists</h2><a href="/dashboard/filtering/log">View refresh log</a></div>
+            {Notice(state.ListsBusy ? "Updating filter lists. Reload this page to see the result." : state.ListError, state.ListError is not null)}
+            <form class="toolbar" method="post" action="/dashboard/filtering/list">
+              {Hidden("operation", "add")}{Field("HTTPS list URL", "url", "", "url", "required")}
+              <label class="field">List type<select name="kind"><option value="block">Blocklist</option><option value="allow">Allowlist</option></select></label>
+              <button class="primary"{disabled}>Add list</button>
+            </form>
+            <div class="scroll section-note"><table><thead><tr><th scope="col">List URL</th><th scope="col">Type</th>
+            <th scope="col">Status</th><th scope="col">Last successful update</th><th scope="col">Actions</th></tr></thead><tbody>
+            """);
+        FilterLists.Row[] lists = state.Lists;
+        if (lists.Length == 0)
+            body.Append("""<tr><td colspan="5" class="muted">No filter lists configured.</td></tr>""");
+        foreach (FilterLists.Row list in lists)
+        {
+            string status = !list.Enabled ? "Disabled" : list.Updated is null ? "No downloaded rules" : "Enabled";
+            string updated = list.Updated is { } time ? Escape(time.UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'")) : "Never";
+            string error = list.Error is null ? "" : $"""
+                <div class="bad">Refresh failed</div>
+                <div class="caption">{(list.Enabled && list.Updated is not null ? "Using the last good copy. " : "")}{Escape(list.Error)}</div>
+                """;
+            body.Append($"""
+                <tr><td class="mono">{Escape(list.Url)}</td><td>{(list.Allowlist ? "Allowlist" : "Blocklist")}</td>
+                <td>{status}{error}</td><td>{updated}</td><td>
+                <form class="actions" method="post" action="/dashboard/filtering/list">{Hidden("id", list.Id.ToString())}
+                  <button name="operation" value="refresh"{disabled}>Refresh</button>
+                  <button name="operation" value="{(list.Enabled ? "disable" : "enable")}"{disabled}>{(list.Enabled ? "Disable" : "Enable")}</button>
+                  <details><summary>Remove</summary><button name="operation" value="remove"{disabled}>Confirm remove</button></details>
+                </form></td></tr>
+                """);
+        }
+        body.Append($"""
+            </tbody></table></div>
+            <form class="toolbar section-note" method="post" action="/dashboard/filtering/schedule">
+              {Field("Auto-refresh interval in hours (0 turns it off)", "hours", state.ListRefreshHours.ToString(), "number", """min="0" max="168" required""")}
+              <button>Save interval</button></form></section>
+            <section class="panel"><h2>DNS rewrites</h2>
+            <details class="section-note"><summary>Add rewrite</summary>{RewriteForm(null)}</details>
+            <div class="scroll section-note"><table><thead><tr><th scope="col">Hostname</th><th scope="col">Destination</th>
+            <th scope="col">Actions</th></tr></thead><tbody>
+            """);
+        LocalRewrites.Entry[] rewrites = state.Rewrites;
+        if (rewrites.Length == 0)
+            body.Append("""<tr><td colspan="3" class="muted">No DNS rewrites configured.</td></tr>""");
+        foreach (LocalRewrites.Entry rewrite in rewrites)
+            body.Append($"""
+                <tr><td class="mono">{Escape(rewrite.Hostname)}</td><td class="mono">{Escape(rewrite.Destination)}</td>
+                <td><details><summary>Edit or delete</summary>{RewriteForm(rewrite)}</details></td></tr>
+                """);
+        body.Append($"""
+            </tbody></table></div></section>
+            <section class="panel"><h2>Custom rules</h2>{ConfigStatus(state.UpdateStatus)}
+            <form method="post" action="/dashboard/filtering/rules">
+              <label class="field">Rules<textarea name="rules">{Escape(state.Settings.CustomRules)}</textarea></label>
+              <button class="primary">Save custom rules</button>
+            </form></section>
+            """);
+        return body.ToString();
+    }
+
+    public static string Log(string text) => Document("Filter list refresh log", $"""
+        <main class="content"><p><a href="/dashboard/filtering">&larr; Filtering</a></p>
+        <h1>Latest filter list refresh failure</h1><section class="panel">
+        <pre>{Escape(text.Length == 0 ? "No refresh failures recorded." : text)}</pre></section></main>
+        """);
+
+    private static string RewriteForm(LocalRewrites.Entry? rewrite) => $"""
+        <form class="toolbar" method="post" action="/dashboard/filtering/rewrite">
+        {Hidden("previous-host", rewrite?.Hostname ?? "")}{Hidden("previous-destination", rewrite?.Destination ?? "")}
+        {Field("Hostname or wildcard", "hostname", rewrite?.Hostname, "text", """required placeholder="*.home.arpa" """)}
+        {Field("Destination", "destination", rewrite?.Destination, "text", "required")}
+        <button class="primary" name="operation" value="save">Save rewrite</button>
+        {(rewrite is null ? "" : """<button name="operation" value="delete" formnovalidate>Delete</button>""")}
+        </form>
+        """;
+
+    private static string Clients(ClientRegistration[] clients, string? editor)
+    {
+        if (editor is not null)
+        {
+            ClientRegistration? selected = clients.FirstOrDefault(item => item.Name == editor);
+            if (editor.Length != 0 && selected is null)
+                return Notice("This client no longer exists.", true);
+            return $"""
+                <section class="panel"><h2>{(selected is null ? "Add client" : "Edit " + Escape(selected.Name))}</h2>
+                <form method="post" action="/dashboard/clients/save">
+                {Hidden("previous-name", selected?.Name ?? "")}
+                {Field("Client name", "name", selected?.Name, "text", "required")}
+                {Field("IP addresses or CIDR ranges, separated by commas", "addresses", string.Join(", ", selected?.Addresses ?? []), "text", "required")}
+                <details><summary>Tags</summary>{Choices("tag", ClientTags.Supported, selected?.Tags ?? [])}</details>
+                <label class="field">DNS filter rules<select name="rules-mode">{Options([("inherit", "Use network settings"), ("bypass", "Bypass rules and rewrites")], selected?.BypassFilterRules == true ? "bypass" : "inherit")}</select></label>
+                <label class="field">Safe Search<select name="safe-mode">{Options([("inherit", "Use network settings"), ("custom", "Use providers selected below")], selected?.SafeSearchProviders is null ? "inherit" : "custom")}</select></label>
+                {Choices("provider", Providers, selected?.SafeSearchProviders ?? [])}
+                <label class="field">Service blocking<select name="service-mode">{Options([("inherit", "Use network settings"), ("custom", "Use services selected below"), ("off", "Off")], selected is null || selected.UseGlobalServices ? "inherit" : selected.ServicePolicy is null ? "off" : "custom")}</select></label>
+                {ServiceEditor(selected?.ServicePolicy)}
+                <div class="actions section-note"><button class="primary" name="operation" value="save">Save client</button><a href="/dashboard/clients">Cancel</a>
+                {(selected is null ? "" : """<button name="operation" value="remove" formnovalidate>Remove client</button>""")}</div>
+                </form></section>
+                """;
+        }
+
+        var output = new StringBuilder("""
+            <section class="panel"><div class="section-head"><h2>Named clients</h2><a class="button primary" href="/dashboard/clients?edit=">Add client</a></div>
+            <div class="scroll"><table><thead><tr><th scope="col">Client</th><th scope="col">IP or CIDR</th>
+            <th scope="col">DNS filter rules</th><th scope="col">Service blocking</th><th scope="col">Safe Search</th><th scope="col">Actions</th></tr></thead><tbody>
+            """);
+        foreach (ClientRegistration client in clients)
+            output.Append($"""
+                <tr><td>{Escape(client.Name)}</td><td class="mono">{Escape(string.Join(", ", client.Addresses))}</td>
+                <td>{(client.BypassFilterRules ? "Bypass" : "Network settings")}</td>
+                <td>{(client.UseGlobalServices ? "Network settings" : client.ServicePolicy is null ? "Off" : "Custom")}</td>
+                <td>{(client.SafeSearchProviders is null ? "Network settings" : client.SafeSearchProviders.Length == 0 ? "Off" : Escape(string.Join(", ", client.SafeSearchProviders)))}</td>
+                <td><a href="/dashboard/clients?edit={Escape(Uri.EscapeDataString(client.Name))}">Edit</a></td></tr>
+                """);
+        if (clients.Length == 0)
+            output.Append("""<tr><td colspan="6" class="muted">No named clients configured.</td></tr>""");
+        output.Append("</tbody></table></div></section>");
+        return output.ToString();
+    }
+
+    private static string Settings(ServiceState.Edit edit, ServiceState.Status status)
+    {
+        var blocking = edit.Blocking ?? BlockingResponse.DefaultSettings;
+        return $"""
+            <form method="post" action="/dashboard/settings/save">
+            <section class="panel"><h2>DNS resolver</h2>
+            {Field("Upstream IP and port", "upstream", edit.Upstream, "text", "required")}
+            <label class="field">Blocking response<select name="mode">{Options([("nxdomain", "NXDOMAIN"), ("refused", "REFUSED"),
+                ("null_ip", "Zero IP address"), ("custom_ip", "Custom IP address"), ("default", "Use hosts-file addresses")], blocking.Mode)}</select></label>
+            <div class="form-grid">{Field("Custom IPv4 address", "ipv4", blocking.Ipv4, "text", "")}
+                {Field("Custom IPv6 address", "ipv6", blocking.Ipv6, "text", "")}</div>
+            {Field("Blocked response and rewrite TTL (seconds)", "ttl", blocking.Ttl.ToString(), "number", """min="0" max="4294967295" required""")}</section>
+            <section class="panel"><h2>Network defaults</h2>{ServiceEditor(edit.GlobalServicePolicy)}
+            <fieldset class="section-note"><legend>Safe Search</legend>{Choices("provider", Providers, edit.SafeSearchProviders ?? [])}</fieldset>
+            {ConfigStatus(status)}<button class="primary">Save network settings</button></section></form>
+            """;
+    }
+
+    private static string ServiceEditor(ServicePolicy? policy)
+    {
+        var output = new StringBuilder("<details class=\"section-note\"><summary>Blocked services and schedule</summary>");
+        output.Append(Choices("service", ServiceCatalog.Supported, policy?.Services ?? []));
+        output.Append(Field("Time zone", "timezone", policy?.TimeZone ?? "UTC", "text", ""));
+        output.Append("""<p class="caption">Enter pause hours as HH:MM-HH:MM. Blank days block all day. Use 24:00 for end of day.</p><div class="form-grid">""");
+        for (int day = 0; day < Days.Length; day++)
+        {
+            ServicePause? pause = policy?.Pauses.FirstOrDefault(item => item.Day == day);
+            string value = pause is null ? "" : $"{pause.Start / 60:00}:{pause.Start % 60:00}-{pause.End / 60:00}:{pause.End % 60:00}";
+            output.Append(Field(Days[day], $"pause-{day}", value, "text", """placeholder="09:00-17:00" """));
+        }
+        output.Append("</div></details>");
+        return output.ToString();
+    }
+
+    private static string Choices(string field, string[] options, string[] selected)
+    {
+        var output = new StringBuilder("""<div class="choice-grid">""");
+        foreach (string option in options)
+            output.Append($"""<label><input type="checkbox" name="{field}" value="{Escape(option)}"{(selected.Contains(option) ? " checked" : "")}>{Escape(option)}</label>""");
+        output.Append("</div>");
+        return output.ToString();
+    }
+
+    private static string Options((string Value, string Label)[] options, string selected) =>
+        string.Concat(options.Select(option =>
+            $"""<option value="{Escape(option.Value)}"{(option.Value == selected ? " selected" : "")}>{Escape(option.Label)}</option>"""));
+
+    private static string Field(string label, string name, string? value, string type, string attributes) =>
+        $"""<label class="field">{label}<input name="{name}" type="{type}" value="{Escape(value)}" {attributes}></label>""";
+
+    private static string Hidden(string name, string value) => $"""<input type="hidden" name="{name}" value="{Escape(value)}">""";
+    private static string Notice(string? message, bool error) => string.IsNullOrEmpty(message) ? "" :
+        $"""<p class="notice{(error ? " error" : "")}" role="{(error ? "alert" : "status")}">{Escape(message)}</p>""";
+    private static string ConfigStatus(ServiceState.Status status) =>
+        $"""<p class="caption section-note">{Escape(status.Message)} &middot; {status.Rules} active rules &middot; {status.Unsupported} unsupported lines</p>""";
 }

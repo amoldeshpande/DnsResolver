@@ -2,11 +2,23 @@ using System.Buffers.Binary;
 
 internal static class RewriteResponse
 {
-    private const uint RewriteTtl = 10;
     private static ReadOnlySpan<byte> QuestionOwner => [0xc0, 12];
 
+    public static int Address(ReadOnlySpan<byte> query, Span<byte> response, int end,
+        RewriteRules.Record rule, uint ttl)
+    {
+        query[..end].CopyTo(response);
+        DnsPacket.Error(response, end, 0);
+        int offset = end;
+        if (DnsPacket.WriteRecord(response, ref offset, QuestionOwner, rule.Type, ttl, rule.Data))
+            response[7] = 1;
+        else
+            response[2] |= 2;
+        return offset;
+    }
+
     public static int Records(ReadOnlySpan<byte> query, Span<byte> response, int end,
-        List<RewriteRules.Record> rules, bool tcp)
+        List<RewriteRules.Record> rules, uint rewriteTtl, bool tcp)
     {
         query[..end].CopyTo(response);
         DnsPacket.Error(response, end, 0);
@@ -19,7 +31,7 @@ internal static class RewriteResponse
         {
             if (rule.Type == 0 || rule.Type != type || !written.Add(rule.Value))
                 continue;
-            if (!Write(output, ref offset, QuestionOwner, rule.Type, RewriteTtl, rule.Data))
+            if (!DnsPacket.WriteRecord(output, ref offset, QuestionOwner, rule.Type, rewriteTtl, rule.Data))
             {
                 response[2] |= 2;
                 break;
@@ -31,14 +43,14 @@ internal static class RewriteResponse
     }
 
     public static int Alias(ReadOnlySpan<byte> query, Span<byte> response, int end,
-        RewriteRules.Record alias, ReadOnlySpan<byte> upstream, int targetEnd, bool tcp)
+        RewriteRules.Record alias, ReadOnlySpan<byte> upstream, int targetEnd, uint rewriteTtl, bool tcp)
     {
         query[..end].CopyTo(response);
         DnsPacket.Error(response, end, (byte)(upstream[3] & 15));
         response[2] |= (byte)(upstream[2] & 2);
         Span<byte> output = tcp ? response : response[..Math.Min(response.Length, 512)];
         int offset = end;
-        if (!Write(output, ref offset, QuestionOwner, 5, RewriteTtl, alias.Data))
+        if (!DnsPacket.WriteRecord(output, ref offset, QuestionOwner, 5, rewriteTtl, alias.Data))
         {
             response[2] |= 2;
             return end;
@@ -70,21 +82,21 @@ internal static class RewriteResponse
 
             bool fits = true;
             if ((type == 1 && size == 4) || (type == 28 && size == 16))
-                fits = Write(output, ref offset, owner[..ownerLength], type, ttl, upstream.Slice(read, size));
+                fits = DnsPacket.WriteRecord(output, ref offset, owner[..ownerLength], type, ttl, upstream.Slice(read, size));
             else if (type is 64 or 65)
             {
                 ReadOnlySpan<byte> data = upstream.Slice(read, size);
                 int targetOffset = 2;
                 if (!DnsPacket.SkipUncompressedName(data, ref targetOffset))
                     return DnsPacket.Error(response, end, 2);
-                fits = Write(output, ref offset, owner[..ownerLength], type, ttl, data);
+                fits = DnsPacket.WriteRecord(output, ref offset, owner[..ownerLength], type, ttl, data);
             }
             else if (type == 5)
             {
                 int targetLength = DnsPacket.ReadName(upstream, ref read, target);
                 if (targetLength == 0 || read != next)
                     return DnsPacket.Error(response, end, 2);
-                fits = Write(output, ref offset, owner[..ownerLength], type, ttl, target[..targetLength]);
+                fits = DnsPacket.WriteRecord(output, ref offset, owner[..ownerLength], type, ttl, target[..targetLength]);
             }
             else
             {
@@ -101,21 +113,5 @@ internal static class RewriteResponse
         }
         BinaryPrimitives.WriteUInt16BigEndian(response[6..], count);
         return offset;
-    }
-
-    private static bool Write(Span<byte> output, ref int offset, ReadOnlySpan<byte> owner,
-        ushort type, uint ttl, ReadOnlySpan<byte> data)
-    {
-        if (output.Length - offset < owner.Length + 10 + data.Length)
-            return false;
-        owner.CopyTo(output[offset..]);
-        int header = offset + owner.Length;
-        BinaryPrimitives.WriteUInt16BigEndian(output[header..], type);
-        BinaryPrimitives.WriteUInt16BigEndian(output[(header + 2)..], 1);
-        BinaryPrimitives.WriteUInt32BigEndian(output[(header + 4)..], ttl);
-        BinaryPrimitives.WriteUInt16BigEndian(output[(header + 8)..], (ushort)data.Length);
-        data.CopyTo(output[(header + 10)..]);
-        offset = header + 10 + data.Length;
-        return true;
     }
 }

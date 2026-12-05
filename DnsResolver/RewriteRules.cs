@@ -9,6 +9,7 @@ internal sealed class RewriteRules
     internal sealed record Record(ushort Type, string Value, byte[] Data, int Order, byte ResponseCode)
     {
         public bool Important { get; init; }
+        public RuleOrigin? Origin { get; init; }
     }
     private sealed record Rule(Record? Value, bool Exception, bool Exact, bool Important,
         DnsTypeConstraint? Types, ClientConstraint? Clients, TagConstraint Tags, HashSet<string>? Excluded, string? ExclusionKey);
@@ -20,7 +21,7 @@ internal sealed class RewriteRules
 
     public int Count { get; private set; }
 
-    public bool Add(string line)
+    public bool Add(string line, string source)
     {
         bool exception = line.StartsWith("@@", StringComparison.Ordinal);
         ReadOnlySpan<char> body = line.AsSpan(exception ? 2 : 0);
@@ -116,8 +117,8 @@ internal sealed class RewriteRules
         if (!rewrite)
             return false;
 
-        if (important && record is not null)
-            record = record with { Important = true };
+        if (record is not null && !badfilter && !exception)
+            record = record with { Important = important, Origin = RuleOrigin.Create(line, source) };
         var rule = new Rule(record, exception, exact, important, types, clients, tags, excluded, exclusionKey);
         if (badfilter)
         {

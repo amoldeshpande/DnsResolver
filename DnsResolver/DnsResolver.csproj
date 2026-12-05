@@ -7,6 +7,7 @@
     <EnableRequestDelegateGenerator>true</EnableRequestDelegateGenerator>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="Dashboard.css" LogicalName="Dashboard.css" />
     <EmbeddedResource Include="ServiceCatalog.tsv" LogicalName="ServiceCatalog.tsv" />
     <None Update="ServiceCatalog.tsv;ServiceCatalog.LICENSE.txt;ServiceCatalog.NOTICE.txt"
           CopyToPublishDirectory="PreserveNewest" TargetPath="licenses/%(Filename)%(Extension)" />
