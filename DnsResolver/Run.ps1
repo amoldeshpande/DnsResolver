@@ -5,7 +5,7 @@ param (
 )
 
 $ErrorActionPreference = 'Stop'
-$root = (Resolve-Path -LiteralPath $Workspace).Path
+$root = (Resolve-Path -LiteralPath $Workspace).ProviderPath
 $work = Join-Path $root 'work'
 $filter = Join-Path $work 'inputs/filter.txt'
 $run = Join-Path $work ('resolver-' + [guid]::NewGuid().ToString('N'))
@@ -21,7 +21,7 @@ foreach ($project in @($PSScriptRoot, (Join-Path $PSScriptRoot '../DnsBaseline')
     if ($LASTEXITCODE -ne 0) { throw "Build failed for $project." }
 }
 
-$dll = Join-Path $artifacts 'bin/DnsResolver/release/DnsResolver.dll'
+$dll = Join-Path $artifacts 'bin/DnsResolver/release/adguard.dll'
 $server = Start-Process -FilePath dotnet -ArgumentList @(
     ('"{0}"' -f $dll), 15353, 15354, $Workers, ('"{0}"' -f $filter)
 ) -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $run 'stdout.log') -RedirectStandardError (Join-Path $run 'stderr.log')

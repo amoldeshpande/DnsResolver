@@ -27,7 +27,7 @@ internal static class DomainCheck
         BinaryPrimitives.WriteUInt16BigEndian(query[^4..], request.Type);
         query[^1] = 1;
 
-        var capture = new RecentQueries(1);
+        var capture = new RecentQueries(1, null);
         Socket? udp = null;
         Span<byte> response = stackalloc byte[512];
         try

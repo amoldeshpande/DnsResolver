@@ -1,9 +1,25 @@
 using System.Net;
+using Microsoft.Extensions.Hosting.WindowsServices;
 
 if (args.Length == 1 && args[0] == "--service")
 {
     string root = Path.Combine(AppContext.BaseDirectory, "data");
-    return WindowsService.Run((token, ready) => ServiceApp.Run(root, token, ready), root);
+    if (!WindowsServiceHelpers.IsWindowsService())
+    {
+        Console.Error.WriteLine("Start adguard through Windows Services, or use --serve in a console.");
+        return 1;
+    }
+    try
+    {
+        ServiceApp.Run(root, CancellationToken.None, true);
+        return 0;
+    }
+    catch (Exception error)
+    {
+        try { File.WriteAllText(Path.Combine(root, "startup-error.txt"), error.ToString()); }
+        catch (Exception writeError) when (writeError is IOException or UnauthorizedAccessException) { }
+        return 1;
+    }
 }
 
 if (args.Length is 1 or 2 && args[0] == "--serve")
@@ -11,7 +27,7 @@ if (args.Length is 1 or 2 && args[0] == "--serve")
     string root = args.Length == 2
         ? Path.GetFullPath(args[1])
         : Path.Combine(AppContext.BaseDirectory, "data");
-    return RunConsole(token => ServiceApp.Run(root, token, () => { }));
+    return RunConsole(token => ServiceApp.Run(root, token, false));
 }
 
 if (args.Length != 4 ||

@@ -9,7 +9,7 @@ internal sealed class ServiceState : IDisposable
     internal sealed record Edit(string Upstream, string CustomRules, ClientRegistration[]? Clients,
         ServicePolicy? GlobalServicePolicy, BlockingResponse.BlockingSettings? Blocking, string[]? SafeSearchProviders);
     internal sealed record Data(Edit Settings, string? Salt, string? Password, LocalRewrites.Entry[]? Rewrites,
-        FilterLists.StoredList[]? Lists, int ListRefreshHours);
+        FilterLists.StoredList[]? Lists, int ListRefreshHours, bool QueryLogging, int LogRetentionDays);
     internal sealed record Status(string Message, int Rules, int Unsupported);
 
     private readonly string path;
@@ -32,8 +32,9 @@ internal sealed class ServiceState : IDisposable
     private string? setup;
     private readonly Dictionary<string, DateTimeOffset> sessions = new(StringComparer.Ordinal);
 
-    public ServiceState(string directory, IPAddress[] dnsAddresses, int dnsPort)
+    public ServiceState(string directory, IPAddress[] dnsAddresses, int dnsPort, ResolverLogs logs)
     {
+        Logs = logs;
         this.dnsAddresses = dnsAddresses;
         this.dnsPort = dnsPort;
         path = Path.Combine(directory, "state.json");
@@ -41,10 +42,12 @@ internal sealed class ServiceState : IDisposable
         listErrorPath = Path.Combine(directory, "filter-list-error.log");
         data = File.Exists(path)
             ? JsonSerializer.Deserialize(File.ReadAllText(path), DiskJson.Default.Data) ?? throw new IOException("Invalid state.json.")
-            : new Data(new Edit("1.1.1.1:53", "", [], null, BlockingResponse.DefaultSettings, null), null, null, null, [], 0);
+            : new Data(new Edit("1.1.1.1:53", "", [], null, BlockingResponse.DefaultSettings, null), null, null, null, [], 0, false, 14);
         ClientRegistration[] registrations = data.Settings.Clients ?? [];
         data = data with { Settings = data.Settings with
             { Clients = registrations, Blocking = data.Settings.Blocking ?? BlockingResponse.DefaultSettings } };
+        Logs.QueryEnabled = data.QueryLogging;
+        Logs.RetentionDays = data.LogRetentionDays is >= 1 and <= 365 ? data.LogRetentionDays : 14;
         var filter = Compile(data.Settings.CustomRules, data.Lists ?? [],
             new NamedClients(registrations, data.Settings.GlobalServicePolicy, data.Settings.SafeSearchProviders));
         Resolver = new Resolver(filter, ParseUpstream(data.Settings.Upstream),
@@ -66,6 +69,7 @@ internal sealed class ServiceState : IDisposable
             ListRefreshHours > 0 ? TimeSpan.Zero : Timeout.InfiniteTimeSpan, RefreshPoll);
     }
 
+    public ResolverLogs Logs { get; }
     public Resolver Resolver { get; }
     public bool NeedsSetup => Volatile.Read(ref data).Password is null;
     public Edit Settings => Volatile.Read(ref data).Settings;
@@ -75,12 +79,104 @@ internal sealed class ServiceState : IDisposable
     public string? ListError => Volatile.Read(ref listError);
     public int ListRefreshHours => Volatile.Read(ref data).ListRefreshHours;
 
-    public void SetListRefreshHours(int hours)
+    public void SetQueryLogging(bool enabled, ResolverLogs.AuditActor actor)
     {
         lock (gate)
         {
-            Save(data with { ListRefreshHours = hours });
-            refreshTimer.Change(hours > 0 ? TimeSpan.Zero : Timeout.InfiniteTimeSpan, RefreshPoll);
+            Logs.Change(actor, "DNS query disk logging", $"{data.QueryLogging} -> {enabled}", () =>
+            {
+                Save(data with { QueryLogging = enabled });
+                Logs.QueryEnabled = enabled;
+            });
+        }
+    }
+
+    public void SetLogRetention(int days, ResolverLogs.AuditActor actor)
+    {
+        if (days is < 1 or > 365)
+            throw new ArgumentException("Enter a log retention period from 1 to 365 days.");
+        lock (gate)
+        {
+            Logs.Change(actor, "Log retention", $"{Logs.RetentionDays} -> {days} days", () =>
+            {
+                Save(data with { LogRetentionDays = days });
+                Logs.RetentionDays = days;
+            });
+        }
+    }
+
+    public void SetFilteringPause(int seconds, ResolverLogs.AuditActor actor)
+    {
+        lock (gate)
+            Logs.Change(actor, "Filtering pause", $"{Resolver.FilteringPauseSeconds} -> {seconds} seconds",
+                () => Resolver.SetFilteringPause(seconds));
+    }
+
+    private static string RewriteText(LocalRewrites.Entry? entry) =>
+        entry is null ? "None" : $"{entry.Hostname} -> {entry.Destination}";
+
+    private static string DescribeChanges(Edit before, Edit after)
+    {
+        var changes = new List<string>();
+        if (before.Upstream != after.Upstream)
+            changes.Add($"Upstream {before.Upstream} -> {after.Upstream}");
+        if (before.Blocking != after.Blocking)
+            changes.Add($"Blocking {before.Blocking} -> {after.Blocking}");
+        if (before.CustomRules != after.CustomRules)
+        {
+            var oldRules = FilterLists.Lines(before.CustomRules).ToHashSet(StringComparer.Ordinal);
+            var newRules = FilterLists.Lines(after.CustomRules).ToHashSet(StringComparer.Ordinal);
+            changes.Add($"Custom rules: {newRules.Count(rule => !oldRules.Contains(rule))} added, " +
+                $"{oldRules.Count(rule => !newRules.Contains(rule))} removed");
+        }
+        if (!(before.SafeSearchProviders ?? []).SequenceEqual(after.SafeSearchProviders ?? []))
+            changes.Add($"Safe Search: {string.Join(", ", before.SafeSearchProviders ?? [])} -> {string.Join(", ", after.SafeSearchProviders ?? [])}");
+        if (!SamePolicy(before.GlobalServicePolicy, after.GlobalServicePolicy))
+            changes.Add($"Network service blocking: {PolicyText(before.GlobalServicePolicy)} -> {PolicyText(after.GlobalServicePolicy)}");
+        var clients = (before.Clients ?? []).ToDictionary(static client => client.Name, StringComparer.Ordinal);
+        foreach (ClientRegistration client in after.Clients ?? [])
+        {
+            if (!clients.Remove(client.Name, out ClientRegistration? old))
+                changes.Add("Client added: " + client.Name);
+            else if (!old.Addresses.SequenceEqual(client.Addresses) ||
+                !(old.Tags ?? []).SequenceEqual(client.Tags ?? []) ||
+                old.UseGlobalServices != client.UseGlobalServices ||
+                old.BypassFilterRules != client.BypassFilterRules ||
+                (old.SafeSearchProviders is null) != (client.SafeSearchProviders is null) ||
+                !(old.SafeSearchProviders ?? []).SequenceEqual(client.SafeSearchProviders ?? []) ||
+                !SamePolicy(old.ServicePolicy, client.ServicePolicy))
+                changes.Add($"Client {client.Name}: {ClientText(old)} -> {ClientText(client)}");
+        }
+        foreach (string name in clients.Keys)
+            changes.Add("Client removed: " + name);
+        string summary = changes.Count == 0 ? "No setting values changed." : string.Join("; ", changes);
+        return summary.Length <= 4096 ? summary : summary[..4093] + "...";
+    }
+
+    private static bool SamePolicy(ServicePolicy? left, ServicePolicy? right) =>
+        ReferenceEquals(left, right) || (left is not null && right is not null &&
+            left.TimeZone == right.TimeZone && left.Services.SequenceEqual(right.Services) && left.Pauses.SequenceEqual(right.Pauses));
+
+    private static string PolicyText(ServicePolicy? policy) => policy is null ? "Off" :
+        $"{string.Join(", ", policy.Services)} ({policy.TimeZone}; " +
+        string.Join(", ", policy.Pauses.Select(static pause =>
+            $"{(DayOfWeek)pause.Day} {pause.Start / 60:00}:{pause.Start % 60:00}-{pause.End / 60:00}:{pause.End % 60:00}")) + ")";
+
+    private static string ClientText(ClientRegistration client) =>
+        $"addresses {string.Join(", ", client.Addresses)}; tags {string.Join(", ", client.Tags ?? [])}; " +
+        $"rules {(client.BypassFilterRules ? "bypassed" : "inherited")}; " +
+        $"services {(client.UseGlobalServices ? "inherited" : PolicyText(client.ServicePolicy))}; " +
+        $"Safe Search {(client.SafeSearchProviders is null ? "inherited" : string.Join(", ", client.SafeSearchProviders))}";
+
+    public void SetListRefreshHours(int hours, ResolverLogs.AuditActor actor)
+    {
+        lock (gate)
+        {
+            Logs.Change(actor, "List refresh interval", $"{data.ListRefreshHours} -> {hours} hours", () =>
+            {
+                Save(data with { ListRefreshHours = hours });
+                refreshTimer.Change(hours > 0 ? TimeSpan.Zero : Timeout.InfiniteTimeSpan, RefreshPoll);
+            });
         }
     }
 
@@ -99,7 +195,7 @@ internal sealed class ServiceState : IDisposable
             if (index < 0)
                 return;
             var snapshot = (FilterLists.StoredList[])entries.Clone();
-            queued = jobs.TryAdd(() => ApplyListChange(snapshot, index, "scheduled refresh"));
+            queued = jobs.TryAdd(() => ApplyListChange(snapshot, index, "scheduled refresh", ResolverLogs.AuditActor.Scheduler));
         }
         finally
         {
@@ -114,7 +210,7 @@ internal sealed class ServiceState : IDisposable
             return File.Exists(listErrorPath) ? File.ReadAllText(listErrorPath) : "";
     }
 
-    public bool ChangeRewrite(LocalRewrites.Change change)
+    public bool ChangeRewrite(LocalRewrites.Change change, ResolverLogs.AuditActor actor)
     {
         lock (gate)
         {
@@ -142,14 +238,17 @@ internal sealed class ServiceState : IDisposable
                 throw new ArgumentException("Use up to 1024 DNS rewrites.");
             LocalRewrites.Entry[] updated = entries.ToArray();
             var compiled = new LocalRewrites(updated);
-            Save(data with { Rewrites = updated });
-            Resolver.UpdateLocalRewrites(compiled);
+            Logs.Change(actor, "DNS rewrite", $"{RewriteText(change.Before)} -> {RewriteText(change.After)}", () =>
+            {
+                Save(data with { Rewrites = updated });
+                Resolver.UpdateLocalRewrites(compiled);
+            });
             return true;
         }
     }
     public Status UpdateStatus => Volatile.Read(ref status);
 
-    public string? SignIn(string? code, string? password, bool initialize)
+    public string? SignIn(string? code, string? password, bool initialize, ResolverLogs.AuditActor actor)
     {
         if (password is null || password.Length is < 12 or > 256)
             return null;
@@ -167,7 +266,7 @@ internal sealed class ServiceState : IDisposable
                     Salt = Convert.ToHexString(salt),
                     Password = Convert.ToHexString(Derive(password, salt))
                 };
-                Save(updated);
+                Logs.Change(actor, "Administrator setup", "Administrator account initialized.", () => Save(updated));
                 setup = null;
                 File.Delete(setupPath);
             }
@@ -205,17 +304,32 @@ internal sealed class ServiceState : IDisposable
         }
     }
 
-    public bool Schedule(Edit edit)
+    public bool Schedule(Edit edit, ResolverLogs.AuditActor actor)
     {
         var prepared = Prepare(edit);
         return jobs.TryAdd(() => ApplySettings(edit.Clients is null && !ReferenceEquals(prepared.Edit.Clients, Settings.Clients)
-            ? Prepare(edit) : prepared));
+            ? Prepare(edit) : prepared, actor));
     }
 
-    public bool ScheduleDashboardChange(Func<Edit, Edit> change)
+    public async Task<bool> ApplyDashboardChange(Func<Edit, Edit> change, ResolverLogs.AuditActor actor)
     {
-        Prepare(change(Settings));
-        return jobs.TryAdd(() => ApplySettings(Prepare(change(Settings))));
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!jobs.TryAdd(() =>
+        {
+            try
+            {
+                ApplySettings(Prepare(change(Settings)), actor);
+                completion.SetResult();
+            }
+            catch (Exception error)
+            {
+                completion.SetException(error);
+                throw;
+            }
+        }))
+            return false;
+        await completion.Task.WaitAsync(stop.Token).ConfigureAwait(false);
+        return true;
     }
 
     private (Edit Edit, IPEndPoint Upstream, NamedClients Clients, BlockingResponse Blocking) Prepare(Edit edit)
@@ -230,20 +344,23 @@ internal sealed class ServiceState : IDisposable
         return (edit, upstream, clients, new BlockingResponse(edit.Blocking));
     }
 
-    private void ApplySettings((Edit Edit, IPEndPoint Upstream, NamedClients Clients, BlockingResponse Blocking) prepared)
+    private void ApplySettings((Edit Edit, IPEndPoint Upstream, NamedClients Clients, BlockingResponse Blocking) prepared, ResolverLogs.AuditActor actor)
     {
         var (edit, upstream, clients, blocking) = prepared;
         Volatile.Write(ref status, status with { Message = "Updating" });
         DomainFilter compiled = Compile(edit.CustomRules, data.Lists ?? [], clients);
         lock (gate)
         {
-            Save(data with { Settings = edit });
-            Resolver.Update(compiled, upstream, blocking);
+            Logs.Change(actor, "Resolver settings", DescribeChanges(data.Settings, edit), () =>
+            {
+                Save(data with { Settings = edit });
+                Resolver.Update(compiled, upstream, blocking);
+            });
         }
         Volatile.Write(ref status, FilterStatus("Applied", compiled));
     }
 
-    public bool ScheduleListChange(FilterLists.ListChange change)
+    public bool ScheduleListChange(FilterLists.ListChange change, ResolverLogs.AuditActor actor)
     {
         if (change.Action is not ("add" or "enable" or "disable" or "remove" or "refresh"))
             throw new ArgumentException("Select a valid list action.");
@@ -269,7 +386,7 @@ internal sealed class ServiceState : IDisposable
             else if (index < 0)
                 throw new ArgumentException("This filter list no longer exists.");
             Volatile.Write(ref listError, null);
-            queued = jobs.TryAdd(() => ApplyListChange(entries, index, change.Action));
+            queued = jobs.TryAdd(() => ApplyListChange(entries, index, change.Action, actor));
             return queued;
         }
         finally
@@ -279,7 +396,7 @@ internal sealed class ServiceState : IDisposable
         }
     }
 
-    private void ApplyListChange(FilterLists.StoredList[] entries, int index, string action)
+    private void ApplyListChange(FilterLists.StoredList[] entries, int index, string action, ResolverLogs.AuditActor actor)
     {
         try
         {
@@ -287,6 +404,8 @@ internal sealed class ServiceState : IDisposable
                 return;
             if (action == "scheduled refresh")
                 Volatile.Write(ref listError, null);
+            Guid listId = entries[index].Id;
+            string listHost = new Uri(entries[index].Url).Host;
             if (action == "remove")
                 entries = [.. entries.AsSpan(0, index), .. entries.AsSpan(index + 1)];
             else if (action is "enable" or "disable")
@@ -298,7 +417,8 @@ internal sealed class ServiceState : IDisposable
                 if (failure is not null && !stop.IsCancellationRequested)
                 {
                     string target = new Uri(entries[index].Url).GetLeftPart(UriPartial.Authority);
-                    string details = $"{DateTimeOffset.UtcNow:O} List {entries[index].Id} ({target}){Environment.NewLine}{failure}";
+                    Logs.Error("Filter list refresh failed", $"List {listId} ({listHost}): {failure.GetType().Name}. {failure.InnerException?.Message ?? failure.Message}");
+                    string details = $"{DateTimeOffset.Now:O} List {entries[index].Id} ({target}){Environment.NewLine}{failure}";
                     try
                     {
                         lock (gate)
@@ -316,13 +436,20 @@ internal sealed class ServiceState : IDisposable
                 edit.GlobalServicePolicy, edit.SafeSearchProviders));
             lock (gate)
             {
-                Save(data with { Lists = entries });
-                Resolver.Update(compiled, ParseUpstream(edit.Upstream), new BlockingResponse(edit.Blocking!));
+                string detail = $"List {listId} ({listHost})";
+                if (action is "refresh" or "scheduled refresh" or "add")
+                    detail += entries[index].Error is null ? "; download succeeded" : "; download failed";
+                Logs.Change(actor, "Filter list " + action, detail, () =>
+                {
+                    Save(data with { Lists = entries });
+                    Resolver.Update(compiled, ParseUpstream(edit.Upstream), new BlockingResponse(edit.Blocking!));
+                });
             }
             Volatile.Write(ref status, FilterStatus("Applied", compiled));
         }
         catch (Exception error) when (error is IOException or ArgumentException or UnauthorizedAccessException)
         {
+            Logs.Error("Filter list update failed", error.Message);
             Volatile.Write(ref listError, error.Message);
         }
         finally
@@ -340,6 +467,7 @@ internal sealed class ServiceState : IDisposable
             try { job(); }
             catch (Exception error) when (error is IOException or ArgumentException or UnauthorizedAccessException)
             {
+                Logs.Error("Settings update failed", error.Message);
                 Volatile.Write(ref status, status with { Message = "Update failed: " + error.Message });
             }
         }

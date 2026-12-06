@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][ValidateRange(1,60)][int]$Seconds
 )
 $ErrorActionPreference = 'Stop'
-$root = (Resolve-Path -LiteralPath $Workspace).Path
+$root = (Resolve-Path -LiteralPath $Workspace).ProviderPath
 $work = Join-Path $root 'work'
 $exe = Join-Path $work 'AdGuardHome/AdGuardHome.exe'
 $filter = Join-Path $work 'inputs/filter.txt'

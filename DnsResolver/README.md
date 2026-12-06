@@ -33,21 +33,44 @@ Medians of three two-second IPv4 UDP loopback trials with eight clients. The com
 
 ## Windows service installation
 
-Publish a trimmed, self-contained JIT folder to `outputs/DnsResolver-trimmed-win-x64`:
+The Windows host needs the .NET 10 ASP.NET Core Runtime for the published architecture. The app uses the latest installed 10.0 patch.
+
+### First install
+
+Use a dedicated local folder on the DNS host. Run these commands from the resolver project directory in an elevated Windows PowerShell session on that host.
 
 ```powershell
-pwsh -NoProfile -File outputs/DnsResolver/Publish.ps1 -Workspace . -Runtime win-x64
+.\publish.cmd "C:\adguard"
+.\Install-WindowsService.ps1 -InstallDirectory 'C:\adguard'
 ```
 
-Place the entire published folder at your chosen installation path. From an elevated PowerShell 7 session, run the installer with that path and the host's LAN address:
+If you publish from a build machine to a local staging folder or network share, pass that folder to the installer on the DNS host. The installer copies the published files into the local installation folder before registering the service.
 
 ```powershell
-pwsh -NoProfile -File outputs/DnsResolver/Install-WindowsService.ps1 -InstallDirectory '<chosen directory>' -LanAddress '<host LAN IP>' -DnsPort 53 -AdminPort 18053
+.\Install-WindowsService.ps1 -PublishDirectory '\\server\share\adguard' -InstallDirectory 'C:\adguard'
 ```
 
-The service executable and bundled .NET runtime run from that directory. The service uses its own `data` subdirectory for listener settings, the one-time setup code, the password verifier, filter subscriptions, downloaded rules, and startup errors. The installer registers automatic startup and scopes the firewall rules to the local subnet on Domain and Private profiles. Use the direct IP address printed by the installer to open the dashboard. Enter the setup code from `data/setup-code.txt` and choose an admin password of at least 12 characters. Use HTTP administration on the trusted LAN as agreed.
+The installer uses DNS port 53 and HTTP dashboard port 18053. It picks the LAN IPv4 address when there is one candidate and asks you to choose when there are several. Pass `-LanAddress` to choose the address ahead of time or when detection finds none. Use `-DnsPort` and `-AdminPort` to override either port.
 
-The dashboard accepts an upstream IP and port, HTTPS list URLs, and custom rules. Apply queues a background download and compile. A failed update leaves the last working configuration and rules active. Recent queries are held in memory. Edit `data/listeners.json` and restart the service to change the bind addresses or ports. Use `data/startup-error.txt` to diagnose a service startup failure, including a DNS port conflict.
+The installer registers the `adguard` service and runs `adguard.exe` from that directory using the installed .NET runtime. The service uses its own `data` subdirectory for listener settings, the one-time setup code, the password verifier, filter subscriptions, downloaded rules, and startup errors. The installer registers automatic startup and scopes the firewall rules to the local subnet on Domain and Private profiles. Use the direct IP address printed by the installer to open the dashboard. Enter the setup code from `data/setup-code.txt` and choose an admin password of at least 12 characters. Use HTTP administration on the trusted LAN as agreed.
+
+### Upgrade
+
+Stop the `adguard` service with `Stop-Service -Name adguard` in an elevated PowerShell session and back up the installation's `data` directory. Publish to the same installation folder, or copy the new published files from your staging share. Publishing preserves `data`. After the files are in place, run `Start-Service -Name adguard`.
+
+### Uninstall
+
+If your router or devices use DNS Filter for DNS, point them to another DNS server first. On the DNS host, run the following in an elevated Windows PowerShell session.
+
+```powershell
+.\Uninstall-WindowsService.ps1
+```
+
+The script stops and removes the `adguard` service and removes the firewall rules created by the installer. The installation folder remains on disk. Back up its `data` subdirectory if you want to keep the configuration and logs. Delete the installation folder (for example, `C:\adguard`) to remove the binaries and any data still in that folder.
+
+## Dashboard
+
+The dashboard accepts an upstream IP and port, HTTPS list URLs, and custom rules. Apply queues a background download and compile. A failed update leaves the last working configuration and rules active. Recent queries are held in memory. Edit `data/listeners.json` and restart the service to change the bind addresses or ports. The installer waits for the dashboard to answer before printing its URL. Use `data/startup-error.txt` to diagnose a service startup failure, including a DNS port conflict.
 
 In **Filtering > Filter lists**, enter an HTTPS URL, choose **Blocklist** or **Allowlist**, and select **Add list**. Each list has its own refresh, enable or disable, and remove controls. A failed refresh keeps the last successful copy and its update time. Saving other settings uses the stored copies. Up to eight lists can be configured.
 
@@ -63,6 +86,12 @@ In **Query log** or **Overview > Recent queries**, expand a decision to see its 
 
 Overview statistics summarize the retained query log, and the activity chart shows retained queries from the last hour. Dashboard navigation and forms work without JavaScript. JavaScript refreshes the activity chart and query rows while those pages are open.
 
+**Logs** shows configuration changes, service errors, and optional DNS query history. **Show entries from this date** uses the Windows host's local date. Leave it blank for the latest entries across all dates. Downloads contain the full JSON Lines files from `data/logs`. New entries use local time with an offset. Files roll at 20 MB and at local midnight. Old files expire after 14 days by default. Change the number of days under **Log retention**. The Logs page shows the installation drive's free space and the size of logs, configuration, and binaries. Overview displays an alert below 25% free.
+
+DNS query disk logging defaults to off. When enabled, a background writer batches up to 256 entries at a time and flushes the queue about every five seconds. It uses overlapped I/O on Windows. If the queue fills or a write fails, the Logs page counts missed entries. A normal shutdown drains the queue.
+
+Configuration changes require an audit write flushed to disk before they apply. Each attempt and its result share a change ID. An attempt without a result means the result could not be recorded. The audit log records the administrator's address and a change summary without credentials.
+
 In **Overview > Check a domain**, choose a record type and optionally enter a client IP. Leave the client blank to use the dashboard connection's IP address. The check uses live resolution with that client's settings and reports the DNS response, answer count, and available decision details. Recent queries and the query log label the entry **Dashboard check**. These entries bypass the shared answer cache and are excluded from traffic statistics.
 
 In Resolver settings, **DNS blocking response** applies across the network to rule blocks, blocked services, and blocked upstream answers. NXDOMAIN is the default. REFUSED returns response code 5, and the IP modes return zero or configured addresses for A and AAAA requests. **Use hosts-file addresses** returns matching addresses from hosts-format entries in custom rules or subscriptions, such as `192.0.2.10 printer.example`. Entries match the exact name, and other blocks or missing address families return zero addresses in this mode. HTTPS queries follow the selected response code and receive an empty answer in the IP modes. Other query types receive an empty answer. The TTL applies to generated address and negative authority records. A TTL of zero uses a 3600-second fallback for negative authority records. The same TTL applies to records created by explicit DNS rewrites. When a CNAME rewrite resolves its target upstream, the generated CNAME uses this setting and records from upstream keep their original TTLs.
@@ -72,7 +101,7 @@ In Resolver settings, **DNS blocking response** applies across the network to ru
 The self-contained Windows x64 build in foreground service mode completed 36 IPv4 UDP loopback trials with query logging enabled. The eight-client mixed workload reached a median of 79,757 queries per second at 255 microseconds p99. See [hosted-results.csv](../reports/DnsResolver/hosted-results.csv). These timings measure steady-state DNS traffic. The separate outage check held upstream replies and verified that blocked and cached UDP queries remained responsive.
 
 
-The trimmed Windows x64 build has 114 DLLs and occupies 25.36 MiB before compression. The original untrimmed build shipped 330 DLLs and occupied about 105 MiB. The trimmed build includes the JIT runtime and retains Kestrel for the dashboard. The MVC assemblies are absent.
+The previous trimmed Windows x64 build included the runtime and occupied 25.36 MiB before compression. The current release uses the installed .NET and ASP.NET Core shared frameworks.
 
 ## Filtering rule precedence
 

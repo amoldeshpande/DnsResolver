@@ -5,7 +5,8 @@ using System.Text.Encodings.Web;
 internal static class Dashboard
 {
     private static readonly (string Path, string Title)[] Pages =
-        [("overview", "Overview"), ("queries", "Query log"), ("filtering", "Filtering"), ("clients", "Clients"), ("settings", "Settings")];
+        [("overview", "Overview"), ("queries", "Query log"), ("filtering", "Filtering"), ("clients", "Clients"), ("logs", "Logs"), ("settings", "Settings")];
+    internal sealed record LogFilter(string Kind, string Date);
     private static readonly string[] Providers = ["Bing", "DuckDuckGo", "Ecosia", "Google", "Pixabay", "Yandex", "YouTube"];
     private static readonly string[] Days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
@@ -28,7 +29,7 @@ internal static class Dashboard
     }
 
     public static string Page(string page, ServiceState state, RecentQueries recent, string? notice, bool failed,
-        DomainCheck.Result? check, DomainCheck.Request? request, string? editor)
+        DomainCheck.Result? check, DomainCheck.Request? request, string? editor, LogFilter? logFilter)
     {
         string title = Pages.First(item => item.Path == page).Title;
         var body = new StringBuilder();
@@ -58,6 +59,9 @@ internal static class Dashboard
                 break;
             case "settings":
                 body.Append(Settings(state.Settings, state.UpdateStatus));
+                break;
+            case "logs":
+                body.Append(DashboardLogView.Render(state.Logs, logFilter));
                 break;
         }
         body.Append("</main></div></div>");
@@ -140,11 +144,13 @@ internal static class Dashboard
             DateTimeOffset? refreshed = lists.Where(static list => list.Enabled).Max(list => list.Updated);
             string latest = refreshed is { } time ? Time(time) : "No successful refresh";
             body.Append($"""
+                <div class="overview-status">
+                {DashboardLogView.LowDiskAlert(state.Logs.DiskUsage)}
                 <div class="status section-note"><div><h2>{(seconds > 0 ? $"Filtering paused ({seconds} s remaining)" : "Filtering active")}</h2>
                 <p class="muted">{lists.Count(static list => list.Enabled)} enabled lists &middot; {latest}</p></div>
                 <form method="post" action="/dashboard/overview/pause">
                 {Hidden("seconds", seconds > 0 ? "0" : "300")}<button>{(seconds > 0 ? "Resume filtering" : "Pause for 5 minutes")}</button>
-                </form></div>
+                </form></div></div>
                 """);
             body.Append(Metrics(entries.Where(static query => !query.DashboardCheck).ToArray()));
         }
@@ -216,7 +222,7 @@ internal static class Dashboard
     }
 
     private static bool IsBlocked(RecentQueries.Query query) => query.Decision.StartsWith("Blocked", StringComparison.Ordinal);
-    private static string Time(DateTimeOffset value) => value.UtcDateTime.ToString("HH:mm:ss 'UTC'", System.Globalization.CultureInfo.InvariantCulture);
+    private static string Time(DateTimeOffset value) => value.ToLocalTime().ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
     private static string Client(RecentQueries.Query query) =>
         query.ClientName is { } name ? $"{name} ({query.Client})" : query.Client;
 
@@ -247,7 +253,7 @@ internal static class Dashboard
         foreach (FilterLists.Row list in lists)
         {
             string status = !list.Enabled ? "Disabled" : list.Updated is null ? "No downloaded rules" : "Enabled";
-            string updated = list.Updated is { } time ? Escape(time.UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'")) : "Never";
+            string updated = list.Updated is { } time ? Escape(time.ToLocalTime().ToString("yyyy-MM-dd HH:mm")) : "Never";
             string error = list.Error is null ? "" : $"""
                 <div class="bad">Refresh failed</div>
                 <div class="caption">{(list.Enabled && list.Updated is not null ? "Using the last good copy. " : "")}{Escape(list.Error)}</div>

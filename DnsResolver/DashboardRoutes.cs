@@ -5,21 +5,38 @@ internal static class DashboardRoutes
 {
     private const string Overview = "/dashboard/overview";
 
-    public static void Map(WebApplication app, ServiceState state, RecentQueries recent)
+    public static void Map(WebApplication app, ResolverRuntime runtime, RecentQueries recent)
     {
         using Stream resource = typeof(DashboardRoutes).Assembly.GetManifestResourceStream("Dashboard.css")!;
         using var reader = new StreamReader(resource);
         string css = reader.ReadToEnd();
         app.MapGet("/dashboard.css", () => Results.Text(css, "text/css; charset=utf-8"));
-        app.MapGet("/", (HttpContext context) => ServiceApp.Valid(context, state)
-            ? Results.Redirect(Overview) : Html(Dashboard.Login(state.NeedsSetup, null), 200));
-        app.MapGet("/dashboard/filtering/log", (HttpContext context) => ServiceApp.Valid(context, state)
-            ? Html(Dashboard.Log(state.ReadListErrorLog()), 200) : Results.Redirect("/"));
+        app.MapGet("/", (HttpContext context) => ServiceApp.Valid(context, runtime.State)
+            ? Results.Redirect(Overview) : Html(Dashboard.Login(runtime.State.NeedsSetup, null), 200));
+        app.MapGet("/dashboard/filtering/log", (HttpContext context) => ServiceApp.Valid(context, runtime.State)
+            ? Html(Dashboard.Log(runtime.State.ReadListErrorLog()), 200) : Results.Redirect("/"));
+        app.MapGet("/dashboard/logs/download", (HttpContext context) =>
+        {
+            if (!ServiceApp.Valid(context, runtime.State))
+                return Results.Unauthorized();
+            string kind = context.Request.Query["kind"].ToString();
+            string name = context.Request.Query["file"].ToString();
+            FileInfo? file = runtime.State.Logs.Files(kind).FirstOrDefault(item => item.Name == name);
+            if (file is null)
+                return Results.NotFound();
+            try
+            {
+                return Results.File(new FileStream(file.FullName, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.Asynchronous),
+                    "application/x-ndjson", file.Name);
+            }
+            catch (FileNotFoundException) { return Results.NotFound(); }
+        });
         app.MapGet("/dashboard/{page}", (HttpContext context, string page) =>
         {
             if (!Dashboard.HasPage(page))
                 return Results.NotFound();
-            if (!ServiceApp.Valid(context, state))
+            if (!ServiceApp.Valid(context, runtime.State))
                 return Results.Redirect("/");
             string? notice = context.Request.Query["status"].ToString() switch
             {
@@ -28,26 +45,30 @@ internal static class DashboardRoutes
                 _ => null
             };
             string? editor = context.Request.Query.TryGetValue("edit", out var edit) ? edit.ToString() : null;
-            return Html(Dashboard.Page(page, state, recent, notice, false, null, null, editor), 200);
+            var logFilter = page == "logs" ? new Dashboard.LogFilter(context.Request.Query["kind"].ToString(),
+                context.Request.Query["date"].ToString()) : null;
+            return Html(Dashboard.Page(page, runtime.State, recent, notice, false, null, null, editor, logFilter), 200);
         });
         app.MapGet("/dashboard/{page}/activity", (HttpContext context, string page) =>
         {
-            if (!ServiceApp.Valid(context, state))
+            if (!ServiceApp.Valid(context, runtime.State))
                 return Results.Unauthorized();
-            return page is "overview" or "queries" ? Html(Dashboard.ActivityContent(page, state, recent), 200) : Results.NotFound();
+            return page is "overview" or "queries" ? Html(Dashboard.ActivityContent(page, runtime.State, recent), 200) : Results.NotFound();
         });
         app.MapPost("/dashboard/sign-in", async (HttpContext context) =>
         {
             IFormCollection form = await context.Request.ReadFormAsync(context.RequestAborted);
-            string? token = state.SignIn(form["code"], form["password"], form["initialize"] == "1");
+            string? token;
+            try { token = runtime.State.SignIn(form["code"], form["password"], form["initialize"] == "1", ResolverLogs.AuditActor.From(context)); }
+            catch (IOException error) { return Html(Dashboard.Login(runtime.State.NeedsSetup, error.Message), 503); }
             if (token is null)
-                return Html(Dashboard.Login(state.NeedsSetup, "Sign-in failed. Check the password and setup code."), 401);
+                return Html(Dashboard.Login(runtime.State.NeedsSetup, "Sign-in failed. Check the password and setup code."), 401);
             ServiceApp.SetSession(context, token);
             return Results.Redirect(Overview);
         }).RequireRateLimiting("signin");
         app.MapPost("/dashboard/sign-out", (HttpContext context) =>
         {
-            state.Authorize(context.Request.Cookies[ServiceApp.Cookie], true);
+            runtime.State.Authorize(context.Request.Cookies[ServiceApp.Cookie], true);
             context.Response.Cookies.Delete(ServiceApp.Cookie);
             return Results.Redirect("/");
         });
@@ -55,9 +76,10 @@ internal static class DashboardRoutes
         {
             if (!Dashboard.HasPage(page))
                 return Results.NotFound();
-            if (!ServiceApp.Valid(context, state))
+            if (!ServiceApp.Valid(context, runtime.State))
                 return Results.Redirect("/");
             IFormCollection form = await context.Request.ReadFormAsync(context.RequestAborted);
+            var actor = ResolverLogs.AuditActor.From(context);
             DomainCheck.Request? probe = null;
             try
             {
@@ -68,56 +90,65 @@ internal static class DashboardRoutes
                         if (!ushort.TryParse(form["type"], out ushort type) || type == 0)
                             throw new ArgumentException("Select a DNS record type.");
                         probe = new DomainCheck.Request(form["domain"].ToString(), form["client"].ToString(), type);
-                        var result = DomainCheck.Run(state.Resolver, probe, context.Connection.RemoteIpAddress ?? IPAddress.Loopback, recent);
-                        return Html(Dashboard.Page(page, state, recent, null, false, result, probe, null), 200);
+                        var result = DomainCheck.Run(runtime.State.Resolver, probe, context.Connection.RemoteIpAddress ?? IPAddress.Loopback, recent);
+                        return Html(Dashboard.Page(page, runtime.State, recent, null, false, result, probe, null, null), 200);
+                    case ("logs", "query-logging"):
+                        runtime.State.SetQueryLogging(form["enabled"] == "1", actor);
+                        return Redirect(page, "saved");
+                    case ("logs", "retention"):
+                        if (!int.TryParse(form["days"], out int days))
+                            throw new ArgumentException("Enter a log retention period from 1 to 365 days.");
+                        runtime.State.SetLogRetention(days, actor);
+                        return Redirect(page, "saved");
                     case ("overview", "pause"):
                         if (!int.TryParse(form["seconds"], out int seconds) || seconds is < 0 or > 300)
                             throw new ArgumentException("Use a pause of up to 300 seconds.");
-                        state.Resolver.SetFilteringPause(seconds);
+                        runtime.State.SetFilteringPause(seconds, actor);
                         return Results.Redirect(Overview);
                     case ("filtering", "schedule"):
                         if (!int.TryParse(form["hours"], out int hours) || hours is < 0 or > 168)
                             throw new ArgumentException("Enter a refresh interval from 0 to 168 hours.");
-                        state.SetListRefreshHours(hours);
+                        runtime.State.SetListRefreshHours(hours, actor);
                         return Redirect(page, "saved");
                     case ("filtering", "list"):
                         Guid.TryParse(form["id"], out Guid id);
-                        queued = state.ScheduleListChange(new FilterLists.ListChange(form["operation"].ToString(), id,
-                            form["url"].ToString(), form["kind"] == "allow"));
+                        queued = runtime.State.ScheduleListChange(new FilterLists.ListChange(form["operation"].ToString(), id,
+                            form["url"].ToString(), form["kind"] == "allow"), actor);
                         break;
                     case ("filtering", "rewrite"):
                         string oldHost = form["previous-host"].ToString();
                         var before = oldHost.Length == 0 ? null : new LocalRewrites.Entry(oldHost, form["previous-destination"].ToString());
                         var after = form["operation"] == "delete" ? null :
                             new LocalRewrites.Entry(form["hostname"].ToString(), form["destination"].ToString());
-                        if (!state.ChangeRewrite(new LocalRewrites.Change(before, after)))
+                        if (!runtime.State.ChangeRewrite(new LocalRewrites.Change(before, after), actor))
                             throw new ArgumentException("This rewrite changed. Reload the dashboard and try again.");
                         return Redirect(page, "saved");
                     case ("filtering", "rules"):
                         string rules = form["rules"].ToString();
-                        queued = state.ScheduleDashboardChange(edit => edit with { CustomRules = rules });
+                        queued = await runtime.State.ApplyDashboardChange(edit => edit with { CustomRules = rules }, actor);
                         break;
                     case ("clients", "save"):
-                        queued = SaveClient(state, form);
+                        queued = await SaveClient(runtime.State, form, actor);
                         break;
                     case ("settings", "save"):
-                        queued = SaveSettings(state, form);
+                        queued = await SaveSettings(runtime.State, form, actor);
                         break;
                     default:
                         return Results.NotFound();
                 }
-                return queued ? Redirect(page, "queued") :
-                    Html(Dashboard.Page(page, state, recent, "An update is already queued. Try again shortly.", true, null, null, null), 409);
+                return queued ? Redirect(page, action == "list" ? "queued" : "saved") :
+                    Html(Dashboard.Page(page, runtime.State, recent, "An update is already queued. Try again shortly.", true, null, null, null, null), 409);
             }
-            catch (ArgumentException error)
+            catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException)
             {
                 string? editor = page == "clients" ? form["previous-name"].ToString() : null;
-                return Html(Dashboard.Page(page, state, recent, error.Message, true, null, probe, editor), 400);
+                return Html(Dashboard.Page(page, runtime.State, recent, error.Message, true, null, probe, editor, null),
+                    error is ArgumentException ? 400 : 503);
             }
         });
     }
 
-    private static bool SaveClient(ServiceState state, IFormCollection form)
+    private static Task<bool> SaveClient(ServiceState state, IFormCollection form, ResolverLogs.AuditActor actor)
     {
         string previous = form["previous-name"].ToString();
         bool remove = form["operation"] == "remove";
@@ -134,7 +165,7 @@ internal static class DashboardRoutes
                 form["safe-mode"] == "custom" ? Values(form, "provider") : null);
         }
 
-        return state.ScheduleDashboardChange(edit =>
+        return state.ApplyDashboardChange(edit =>
         {
             var all = new List<ClientRegistration>(edit.Clients ?? []);
             int index = all.FindIndex(client => client.Name == previous);
@@ -147,10 +178,10 @@ internal static class DashboardRoutes
             else
                 all.Add(replacement!);
             return edit with { Clients = all.ToArray() };
-        });
+        }, actor);
     }
 
-    private static bool SaveSettings(ServiceState state, IFormCollection form)
+    private static Task<bool> SaveSettings(ServiceState state, IFormCollection form, ResolverLogs.AuditActor actor)
     {
         if (!uint.TryParse(form["ttl"], out uint ttl))
             throw new ArgumentException("Enter a valid TTL in seconds.");
@@ -159,8 +190,8 @@ internal static class DashboardRoutes
             form["ipv4"].ToString().Trim(), form["ipv6"].ToString().Trim());
         ServicePolicy? services = ReadServicePolicy(form);
         string[] providers = Values(form, "provider");
-        return state.ScheduleDashboardChange(edit => edit with { Upstream = upstream, Blocking = blocking,
-            GlobalServicePolicy = services, SafeSearchProviders = providers });
+        return state.ApplyDashboardChange(edit => edit with { Upstream = upstream, Blocking = blocking,
+            GlobalServicePolicy = services, SafeSearchProviders = providers }, actor);
     }
 
     private static ServicePolicy? ReadServicePolicy(IFormCollection form)

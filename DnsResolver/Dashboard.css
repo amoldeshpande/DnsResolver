@@ -61,7 +61,8 @@ dd{margin:0 0 .45rem;overflow-wrap:anywhere}dt{font-weight:650}
 .overview-layout{display:grid;grid-template-columns:minmax(0,1.8fr) minmax(18rem,1fr);gap:1rem;
   grid-template-areas:"status status" "metrics metrics" "chart check" "queries queries"}
 .overview-layout #activity{display:contents}
-.overview-layout .status{grid-area:status;margin:0}
+.overview-layout .overview-status{grid-area:status}
+.overview-layout .status{margin:0}
 .overview-layout .metrics{grid-area:metrics;margin:0}
 .overview-layout .activity-chart{grid-area:chart;margin:0}
 .overview-layout .domain-check{grid-area:check;margin:0}

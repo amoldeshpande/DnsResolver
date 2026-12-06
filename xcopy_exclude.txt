@@ -1,5 +1,6 @@
 \Images\
 \reports\
+\DnsResolver-win-x64\
 .zip
 .nettrace
 .diagsession

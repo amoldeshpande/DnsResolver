@@ -5,8 +5,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$root = (Resolve-Path -LiteralPath $Workspace).Path
-$program = (Resolve-Path -LiteralPath $ResolverExecutable).Path
+$root = (Resolve-Path -LiteralPath $Workspace).ProviderPath
+$program = (Resolve-Path -LiteralPath $ResolverExecutable).ProviderPath
 $work = Join-Path $root 'work'
 $filter = Join-Path $work 'inputs/filter.txt'
 $run = Join-Path $work ('active-rewrite-benchmark-' + [guid]::NewGuid().ToString('N'))

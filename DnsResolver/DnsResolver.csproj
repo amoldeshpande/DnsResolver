@@ -1,12 +1,19 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
+    <AssemblyName>adguard</AssemblyName>
     <TargetFramework>net10.0</TargetFramework>
+    <SelfContained>false</SelfContained>
+    <RollForward>LatestPatch</RollForward>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <EnableRequestDelegateGenerator>true</EnableRequestDelegateGenerator>
+    <EnableDefaultContentItems>false</EnableDefaultContentItems>
+    <StaticWebAssetsEnabled>false</StaticWebAssetsEnabled>
+    <IsTransformWebConfigDisabled>true</IsTransformWebConfigDisabled>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.13" />
     <EmbeddedResource Include="Dashboard.css" LogicalName="Dashboard.css" />
     <EmbeddedResource Include="ServiceCatalog.tsv" LogicalName="ServiceCatalog.tsv" />
     <None Update="ServiceCatalog.tsv;ServiceCatalog.LICENSE.txt;ServiceCatalog.NOTICE.txt"

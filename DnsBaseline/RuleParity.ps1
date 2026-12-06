@@ -1,7 +1,7 @@
 param([Parameter(Mandatory)][string]$Workspace)
 
 $ErrorActionPreference = 'Stop'
-$root = (Resolve-Path -LiteralPath $Workspace).Path
+$root = (Resolve-Path -LiteralPath $Workspace).ProviderPath
 $work = Join-Path $root 'work'
 $reference = Join-Path $work 'AdGuardHome/AdGuardHome.exe'
 if ((& $reference --version | Out-String) -notmatch '\bv1\.0\.0\b') {
@@ -325,6 +325,10 @@ for ($index=0; $index -lt $catalog.Length; $index++) {
 }
 $resolverData = Join-Path $run 'resolver'
 New-Item -ItemType Directory $resolverData | Out-Null
+$logDirectory = (New-Item -ItemType Directory (Join-Path $resolverData 'logs')).FullName
+$expiredLog = Join-Path $logDirectory 'service-20000101T0000000000000-fixture.jsonl'
+'{}' | Set-Content -LiteralPath $expiredLog -Encoding ascii
+(Get-Item -LiteralPath $expiredLog).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-15)
 @{DnsAddresses=@('127.0.0.1','::1');DnsPort=15655;Workers=2;AdminAddress='127.0.0.1:15681'} |
     ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $resolverData 'listeners.json')
 $remoteRewrite = '||rewrite-disable.parity.example^$dnsrewrite=192.0.2.51'
@@ -684,14 +688,16 @@ try {
     $upstreamTcp.Start()
     $processes += Start-Resolver $reference @('--no-check-update','--no-permcheck','--web-addr','127.0.0.1:15680',
         '--work-dir',('"{0}"' -f $run),'--config',('"{0}"' -f $config)) 'adguard'
-    $dll = Join-Path $artifacts 'bin/DnsResolver/release/DnsResolver.dll'
+    $dll = Join-Path $artifacts 'bin/DnsResolver/release/adguard.dll'
     $processes += Start-Resolver (Get-Command dotnet).Source @(
         ('"{0}"' -f $dll),'--serve',('"{0}"' -f $resolverData)) 'resolver'
 
     foreach ($port in 15653,15655) {
         for ($i=0; ; $i++) {
-            try { $null = Invoke-DnsQuery $port 'ready.parity.example' 1 '127.0.0.1'; break }
-            catch [Net.Sockets.SocketException] { if ($i -ge 50) { throw }; Start-Sleep -Milliseconds 100 }
+            $listenerProbe = [Net.Sockets.TcpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
+            try { $listenerProbe.Connect([Net.IPAddress]::Loopback,$port); break }
+            catch { if ($i -ge 50) { throw }; Start-Sleep -Milliseconds 100 }
+            finally { $listenerProbe.Dispose() }
         }
     }
     $names = @(
@@ -1432,6 +1438,65 @@ try {
     $nativeClient = $dashboardState.settings.clients | Where-Object name -eq 'Native client'
     if ($attempt -ge 40 -or !$nativeClient.bypassFilterRules -or $nativeClient.servicePolicy.pauses[0].start -ne 570 -or
         $dashboardState.settings.customRules -cne $edit.customRules) { throw 'A native settings save lost an unrelated setting.' }
+    $logsPage = Invoke-WebRequest "$admin/dashboard/logs" -WebSession $browser
+    $sampleTime = [DateTimeOffset]::new([DateTime]::Today.AddDays(-1).AddHours(23).AddMinutes(30))
+    $fixture = @{time=$sampleTime.ToUniversalTime().ToString('O');action='Local date fixture';actor='Resolver';
+        outcome='Error';detail='Previous evening';count=1} | ConvertTo-Json -Compress
+    $fixture | Set-Content -LiteralPath (Join-Path $logDirectory 'service-20000101T0000000000000-localdate.jsonl') -Encoding ascii
+    $dateLabel = $sampleTime.ToString('yyyy-MM-dd')
+    $localPage = Invoke-WebRequest "$admin/dashboard/logs?kind=service&date=$dateLabel" -WebSession $browser
+    $nextDate = $sampleTime.AddDays(1).ToString('yyyy-MM-dd')
+    $nextPage = Invoke-WebRequest "$admin/dashboard/logs?kind=service&date=$nextDate" -WebSession $browser
+    if ($localPage.Content -notmatch 'Show entries from this date' -or $localPage.Content -notmatch 'Local date fixture' -or
+        $localPage.Content -notmatch '23:30:00' -or $nextPage.Content -match 'Local date fixture') {
+        throw 'Log date filtering did not use the local calendar date for an existing UTC record.'
+    }
+    $overviewDiskPage = Invoke-WebRequest "$admin/dashboard/overview" -WebSession $browser
+    if ($logsPage.Content -notmatch 'Configuration changes' -or $logsPage.Content -notmatch 'Turn on disk logging' -or
+        $logsPage.Content -notmatch '<h2>Disk space</h2>' -or $logsPage.Content -notmatch '<dt>Binaries</dt>' -or
+        $logsPage.Content -match 'conic-gradient\(|Low disk space\.' -or
+        $overviewDiskPage.Content -match '<h2>Disk space</h2>' -or
+        (Test-Path -LiteralPath $expiredLog) -or (Get-ChildItem -LiteralPath $logDirectory -Filter 'queries-*.jsonl')) {
+        throw 'Logging defaults, retention, or disk usage panel did not apply.'
+    }
+    $auditFile = Get-ChildItem -LiteralPath $logDirectory -File -Filter 'audit-*.jsonl' | Select-Object -First 1
+    $rawAudit = Get-Content -LiteralPath $auditFile.FullName -Raw
+    if ($rawAudit -notmatch 'Administrator \(127\.0\.0\.1\)' -or $rawAudit -notmatch 'Before applying' -or
+        $rawAudit -notmatch '"outcome":"Applied"' -or $rawAudit.Contains($credentials.password) -or $rawAudit.Contains($credentials.code)) {
+        throw 'The audit log did not capture change details without exposing credentials.'
+    }
+    $download = Invoke-WebRequest "$admin/dashboard/logs/download?kind=audit&file=$($auditFile.Name)" -WebSession $browser
+    if ([Text.Encoding]::UTF8.GetString($download.RawContentStream.ToArray()) -cne $rawAudit) {
+        throw 'The dashboard did not download the audit log.'
+    }
+    $files = @(Get-ChildItem -LiteralPath $logDirectory -Filter 'audit-*.jsonl')
+    $locks = @($files | ForEach-Object {
+        [IO.File]::Open($_.FullName,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    })
+    try {
+        $refused = Invoke-WebRequest "$admin/dashboard/filtering/rules" @native -WebSession $browser -SkipHttpErrorCheck -Body @{rules='||must-not-apply.parity.example^'}
+        if ($refused.StatusCode -ne 503 -or $refused.Content -notmatch 'audit log could not be written') {
+            throw 'The dashboard accepted a change while the audit log was unavailable.'
+        }
+        $unchanged = Invoke-RestMethod "$admin/api/config" -WebSession $browser
+        if ($unchanged.settings.customRules -cne $edit.customRules) { throw 'The unaudited setting took effect.' }
+    } finally { foreach ($handle in $locks) { $handle.Dispose() } }
+    $null = Invoke-WebRequest "$admin/dashboard/logs/query-logging" @native -WebSession $browser -Body @{enabled='1'}
+    $null = Invoke-DnsQuery 15655 'logging-enabled.parity.example' 1 '127.0.0.1'
+    for ($attempt=0; $attempt -lt 80; $attempt++) {
+        $dnsLog = Get-ChildItem -LiteralPath $logDirectory -File -Filter 'queries-*.jsonl' | Select-Object -First 1
+        if ($dnsLog -and (Get-Content -Raw -LiteralPath $dnsLog.FullName) -match 'logging-enabled\.parity\.example') { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if ($attempt -ge 80) { throw 'The background writer did not flush the enabled DNS query log.' }
+    $null = Invoke-WebRequest "$admin/dashboard/logs/query-logging" @native -WebSession $browser -Body @{enabled='0'}
+    $loggingOff = Get-Content -LiteralPath (Join-Path $resolverData 'state.json') -Raw | ConvertFrom-Json
+    if ($loggingOff.queryLogging) { throw 'Disabling DNS query logging did not persist.' }
+    $retention = Invoke-WebRequest "$admin/dashboard/logs/retention" @native -WebSession $browser -Body @{days='21'}
+    $savedRetention = Get-Content -LiteralPath (Join-Path $resolverData 'state.json') -Raw | ConvertFrom-Json
+    if ($savedRetention.logRetentionDays -ne 21 -or $retention.Content -notmatch 'expire after 21 days') {
+        throw 'Changing log retention did not persist or appear on the dashboard.'
+    }
     $null = Invoke-WebRequest "$admin/dashboard/sign-out" @native -WebSession $browser
     $activity = Invoke-WebRequest "$admin/dashboard/overview/activity" -WebSession $browser -SkipHttpErrorCheck
     if ($activity.StatusCode -ne 401) { throw 'A signed-out session could still see dashboard activity.' }

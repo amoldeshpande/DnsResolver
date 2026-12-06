@@ -1,0 +1,143 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using static Dashboard;
+
+internal static class DashboardLogView
+{
+    public static string LowDiskAlert(ResolverLogs.Disk? usage) => usage?.AvailablePercent < 25
+        ? """<p class="notice error" role="alert">Low disk space. The installation drive has less than 25% available.</p>"""
+        : "";
+
+    private static string DiskPanel(ResolverLogs.Disk? usage)
+    {
+        if (usage is null)
+            return """<section class="panel"><h2>Disk space</h2><p>Disk usage is unavailable.</p></section>""";
+        string available = usage.AvailablePercent is double percent
+            ? $"{percent:F1}% free on the installation drive" : "Drive space unavailable";
+        return $"""
+            <section class="panel"><div class="section-head"><h2>Disk space</h2><span>{available}</span></div>
+            <dl class="metrics">
+              <div class="metric"><dt>Logs</dt><dd>{FormatBytes(usage.Logs)}</dd></div>
+              <div class="metric"><dt>Configuration</dt><dd>{FormatBytes(usage.Configuration)}</dd></div>
+              <div class="metric"><dt>Binaries</dt><dd>{FormatBytes(usage.Binaries)}</dd></div>
+            </dl></section>
+            """;
+    }
+
+    public static string Render(ResolverLogs logs, LogFilter? filter)
+    {
+        string kind = filter?.Kind is "service" or "queries" ? filter.Kind : "audit";
+        DateOnly? date = DateOnly.TryParseExact(filter?.Date, "yyyy-MM-dd", CultureInfo.InvariantCulture,
+            DateTimeStyles.None, out DateOnly day) ? day : null;
+        string dayValue = date?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? "";
+        string error = logs.WriteError is { } message ? $"""<p class="notice error" role="alert">{Escape(message)}</p>""" : "";
+        var body = new StringBuilder(DiskPanel(logs.DiskUsage));
+        body.Append($"""
+            <section class="panel"><h2>DNS query logging</h2>
+            <p class="caption">Writes in batches. {logs.Dropped} disk log entries missed since startup.</p>
+            <form method="post" action="/dashboard/logs/query-logging">
+            <button name="enabled" value="{(logs.QueryEnabled ? "0" : "1")}">{(logs.QueryEnabled ? "Turn off disk logging" : "Turn on disk logging")}</button></form>
+            {error}</section>
+            <section class="panel"><h2>Log retention</h2>
+            <form class="toolbar" method="post" action="/dashboard/logs/retention">
+            <label class="field">Keep logs for (days)<input name="days" type="number" min="1" max="365" value="{logs.RetentionDays}" required></label>
+            <button>Save retention</button></form></section>
+            <section class="panel"><h2>Log entries</h2>
+            <form class="toolbar" method="get" action="/dashboard/logs">
+            <label class="field">Log<select name="kind">
+            <option value="audit"{(kind == "audit" ? " selected" : "")}>Configuration changes</option>
+            <option value="service"{(kind == "service" ? " selected" : "")}>Service errors</option>
+            <option value="queries"{(kind == "queries" ? " selected" : "")}>DNS queries on disk</option></select></label>
+            <label class="field">Show entries from this date<input type="date" name="date" value="{dayValue}" aria-describedby="log-date-help"></label>
+            <button>Show entries</button></form>
+            <p id="log-date-help" class="caption">Dates use the Windows host's local time. Leave blank to see the latest entries across all dates.</p>
+            <p class="caption section-note">Showing up to 200 matching entries. Files roll over at 20 MB and expire after {logs.RetentionDays} days.</p>
+            """);
+        FileInfo[] files = logs.Files(kind);
+        body.Append("""<div class="scroll"><table><thead><tr><th>Local time</th><th>Action</th><th>Who or what</th><th>Result</th><th>Details</th></tr></thead><tbody>""");
+        int remaining = 200;
+        foreach (FileInfo file in files)
+        {
+            if (remaining == 0)
+                break;
+            if (date is not null && DateOnly.FromDateTime(file.LastWriteTime) < date)
+                continue;
+            try
+            {
+                using var stream = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream);
+                var recent = new Queue<string>();
+                while (reader.ReadLine() is { } line)
+                {
+                    if (date is { } selected && !IsOnLocalDate(line, selected))
+                        continue;
+                    if (recent.Count == remaining)
+                        recent.Dequeue();
+                    recent.Enqueue(line);
+                }
+                foreach (string line in recent.Reverse())
+                {
+                    if (AppendRow(body, kind, line))
+                        remaining--;
+                }
+            }
+            catch (IOException) { }
+        }
+        if (remaining == 200)
+            body.Append("""<tr><td colspan="5">No matching entries.</td></tr>""");
+        body.Append("</tbody></table></div><details class=\"section-note\"><summary>Download retained log files</summary><ul>");
+        foreach (FileInfo file in files)
+            body.Append($"""<li><a href="/dashboard/logs/download?kind={kind}&amp;file={Escape(Uri.EscapeDataString(file.Name))}">{Escape(file.Name)}</a></li>""");
+        body.Append("</ul></details></section>");
+        return body.ToString();
+    }
+
+    private static bool IsOnLocalDate(string line, DateOnly date)
+    {
+        try
+        {
+            using JsonDocument entry = JsonDocument.Parse(line);
+            return entry.RootElement.ValueKind == JsonValueKind.Object &&
+                entry.RootElement.TryGetProperty("time", out JsonElement timestamp) &&
+                timestamp.ValueKind == JsonValueKind.String &&
+                timestamp.TryGetDateTimeOffset(out DateTimeOffset time) &&
+                DateOnly.FromDateTime(time.LocalDateTime) == date;
+        }
+        catch (JsonException) { return false; }
+    }
+
+    private static bool AppendRow(StringBuilder body, string kind, string line)
+    {
+        try
+        {
+            if (kind == "queries")
+            {
+                if (JsonSerializer.Deserialize(line, LogJson.Default.Query) is not { } query)
+                    return false;
+                AppendCells(body, query.Time, query.Domain, query.Client, query.Decision,
+                    (query.DashboardCheck ? "Dashboard check. " : "") + (query.Reason?.Rule ?? query.Reason?.Source ?? ""));
+                return true;
+            }
+
+            if (JsonSerializer.Deserialize(line, LogJson.Default.Event) is not { } entry)
+                return false;
+            string detail = entry.Detail;
+            if (entry.Count > 1)
+                detail += $" ({entry.Count} occurrences)";
+            if (entry.ChangeId is { } id)
+                detail += $" [Change {id}]";
+            AppendCells(body, entry.Time, entry.Action, entry.Actor, entry.Outcome, detail);
+            return true;
+        }
+        catch (JsonException) { return false; }
+    }
+
+    private static void AppendCells(StringBuilder body, DateTimeOffset time, string action, string actor, string result, string detail) =>
+        body.Append($"""<tr><td>{time.ToLocalTime():yyyy-MM-dd HH:mm:ss zzz}</td><td>{Escape(action)}</td><td>{Escape(actor)}</td><td>{Escape(result)}</td><td>{Escape(detail)}</td></tr>""");
+
+    private static string FormatBytes(long bytes) => bytes >= 1_000_000_000_000 ? $"{bytes / 1_000_000_000_000d:F2} TB" :
+        bytes >= 1_000_000_000 ? $"{bytes / 1_000_000_000d:F2} GB" :
+        bytes >= 1_000_000 ? $"{bytes / 1_000_000d:F1} MB" :
+        bytes >= 1_000 ? $"{bytes / 1_000d:F1} kB" : $"{bytes} B";
+}

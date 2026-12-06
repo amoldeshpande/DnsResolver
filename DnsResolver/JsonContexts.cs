@@ -20,3 +20,8 @@ internal partial class DiskJson : JsonSerializerContext;
 [JsonSerializable(typeof(DomainCheck.Result), TypeInfoPropertyName = "DomainCheckResult")]
 [JsonSerializable(typeof(string))]
 internal partial class AdminJson : JsonSerializerContext;
+
+[JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
+[JsonSerializable(typeof(ResolverLogs.Event))]
+[JsonSerializable(typeof(RecentQueries.Query))]
+internal partial class LogJson : JsonSerializerContext;

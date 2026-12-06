@@ -14,7 +14,18 @@ internal static class ServiceApp
     internal sealed record QueryStatus(RecentQueries.Query[] Queries, long Dropped);
     internal const string Cookie = "dns_session";
 
-    public static void Run(string directory, CancellationToken stop, Action ready)
+    public static void Run(string directory, CancellationToken stop, bool windowsService)
+    {
+        using var logs = new ResolverLogs(directory);
+        try { RunService(directory, stop, windowsService, logs); }
+        catch (Exception error)
+        {
+            logs.Error("Resolver service failed", error.ToString());
+            throw;
+        }
+    }
+
+    private static void RunService(string directory, CancellationToken stop, bool windowsService, ResolverLogs logs)
     {
         Directory.CreateDirectory(directory);
         string settingsPath = Path.Combine(directory, "listeners.json");
@@ -35,14 +46,18 @@ internal static class ServiceApp
             admin.Address.Equals(IPAddress.Any) || admin.Address.Equals(IPAddress.IPv6Any))
             throw new ArgumentException("Use explicit DNS and administration addresses.");
 
-        using var state = new ServiceState(directory, addresses, settings.DnsPort);
-        var recent = new RecentQueries(1000);
-        using var dns = new DnsServer(state.Resolver, addresses,
-            settings.DnsPort, settings.Workers, recent, true);
+        using var runtime = new ResolverRuntime(directory, addresses, settings, logs);
+        RecentQueries recent = runtime.Recent;
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
         {
             Args = [], ContentRootPath = AppContext.BaseDirectory
         });
+        if (windowsService)
+        {
+            builder.Services.AddWindowsService(options => options.ServiceName = "adguard");
+            builder.Logging.ClearProviders();
+        }
+        builder.Services.AddHostedService(_ => runtime);
         builder.WebHost.ConfigureKestrel(options =>
         {
             options.Listen(admin);
@@ -85,31 +100,31 @@ internal static class ServiceApp
                 await next();
             });
             app.UseRateLimiter();
-            DashboardRoutes.Map(app, state, recent);
-            app.MapGet("/api/setup", () => Results.Ok(new SetupStatus(state.NeedsSetup)));
+            DashboardRoutes.Map(app, runtime, recent);
+            app.MapGet("/api/setup", () => Results.Ok(new SetupStatus(runtime.State.NeedsSetup)));
             app.MapPost("/api/setup", (HttpContext context, Credentials request) =>
-                SignIn(context, state, request, true)).RequireRateLimiting("signin");
+                SignIn(context, runtime.State, request, true)).RequireRateLimiting("signin");
             app.MapPost("/api/login", (HttpContext context, Credentials request) =>
-                SignIn(context, state, request, false)).RequireRateLimiting("signin");
+                SignIn(context, runtime.State, request, false)).RequireRateLimiting("signin");
             app.MapPost("/api/logout", (HttpContext context) =>
             {
-                if (!state.Authorize(context.Request.Cookies[Cookie], true))
+                if (!runtime.State.Authorize(context.Request.Cookies[Cookie], true))
                     return Results.Unauthorized();
                 context.Response.Cookies.Delete(Cookie);
                 return Results.NoContent();
             });
             app.MapGet("/api/config", (HttpContext context) =>
-                Valid(context, state) ? Results.Ok(new ConfigStatus(state.Settings, state.UpdateStatus, ClientTags.Supported,
-                    ServiceCatalog.Supported, state.Resolver.FilteringPauseSeconds, state.Rewrites,
-                    state.Lists, state.ListsBusy, state.ListError, state.ListRefreshHours)) :
+                Valid(context, runtime.State) ? Results.Ok(new ConfigStatus(runtime.State.Settings, runtime.State.UpdateStatus, ClientTags.Supported,
+                    ServiceCatalog.Supported, runtime.State.Resolver.FilteringPauseSeconds, runtime.State.Rewrites,
+                    runtime.State.Lists, runtime.State.ListsBusy, runtime.State.ListError, runtime.State.ListRefreshHours)) :
                     Results.Unauthorized());
             app.MapPost("/api/config", (HttpContext context, ServiceState.Edit edit) =>
             {
-                if (!Valid(context, state))
+                if (!Valid(context, runtime.State))
                     return Results.Unauthorized();
                 try
                 {
-                    return state.Schedule(edit) ? Results.Accepted() : Results.Conflict("An update is already queued.");
+                    return runtime.State.Schedule(edit, ResolverLogs.AuditActor.From(context)) ? Results.Accepted() : Results.Conflict("An update is already queued.");
                 }
                 catch (ArgumentException error)
                 {
@@ -118,21 +133,21 @@ internal static class ServiceApp
             });
             app.MapPost("/api/filtering-pause", (HttpContext context, FilteringPause request) =>
             {
-                if (!Valid(context, state))
+                if (!Valid(context, runtime.State))
                     return Results.Unauthorized();
                 if (request.Seconds is < 0 or > 300)
                     return Results.BadRequest("Use 0 to resume filtering or 1 to 300 seconds to pause.");
-                state.Resolver.SetFilteringPause(request.Seconds);
+                runtime.State.SetFilteringPause(request.Seconds, ResolverLogs.AuditActor.From(context));
                 return Results.NoContent();
             });
             app.MapPost("/api/rewrites", (HttpContext context, LocalRewrites.Change change) =>
             {
-                if (!Valid(context, state))
+                if (!Valid(context, runtime.State))
                     return Results.Unauthorized();
                 try
                 {
-                    return state.ChangeRewrite(change)
-                        ? Results.Ok(state.Rewrites)
+                    return runtime.State.ChangeRewrite(change, ResolverLogs.AuditActor.From(context))
+                        ? Results.Ok(runtime.State.Rewrites)
                         : Results.Conflict("This rewrite changed. Reload the dashboard and try again.");
                 }
                 catch (ArgumentException error)
@@ -141,23 +156,23 @@ internal static class ServiceApp
                 }
             });
             app.MapGet("/api/filter-lists/log", (HttpContext context) =>
-                Valid(context, state) ? Results.Text(state.ReadListErrorLog()) : Results.Unauthorized());
+                Valid(context, runtime.State) ? Results.Text(runtime.State.ReadListErrorLog()) : Results.Unauthorized());
             app.MapPost("/api/filter-lists/schedule", (HttpContext context, FilterLists.RefreshSchedule schedule) =>
             {
-                if (!Valid(context, state))
+                if (!Valid(context, runtime.State))
                     return Results.Unauthorized();
                 if (schedule.Hours is < 0 or > 168)
                     return Results.BadRequest("Use 0 to turn off automatic refresh or enter 1 to 168 hours.");
-                state.SetListRefreshHours(schedule.Hours);
+                runtime.State.SetListRefreshHours(schedule.Hours, ResolverLogs.AuditActor.From(context));
                 return Results.NoContent();
             });
             app.MapPost("/api/filter-lists", (HttpContext context, FilterLists.ListChange change) =>
             {
-                if (!Valid(context, state))
+                if (!Valid(context, runtime.State))
                     return Results.Unauthorized();
                 try
                 {
-                    return state.ScheduleListChange(change) ? Results.Accepted() : Results.Conflict("An update is already queued.");
+                    return runtime.State.ScheduleListChange(change, ResolverLogs.AuditActor.From(context)) ? Results.Accepted() : Results.Conflict("An update is already queued.");
                 }
                 catch (ArgumentException error)
                 {
@@ -165,15 +180,15 @@ internal static class ServiceApp
                 }
             });
             app.MapGet("/api/queries", (HttpContext context) =>
-                Valid(context, state) ? Results.Ok(new QueryStatus(recent.Read(), recent.Dropped)) :
+                Valid(context, runtime.State) ? Results.Ok(new QueryStatus(recent.Read(), recent.Dropped)) :
                     Results.Unauthorized());
             app.MapPost("/api/domain-check", (HttpContext context, DomainCheck.Request request) =>
             {
-                if (!Valid(context, state))
+                if (!Valid(context, runtime.State))
                     return Results.Unauthorized();
                 try
                 {
-                    return Results.Ok(DomainCheck.Run(state.Resolver, request,
+                    return Results.Ok(DomainCheck.Run(runtime.State.Resolver, request,
                         context.Connection.RemoteIpAddress ?? IPAddress.Loopback, recent));
                 }
                 catch (ArgumentException error)
@@ -183,8 +198,10 @@ internal static class ServiceApp
             });
 
             app.StartAsync(stop).GetAwaiter().GetResult();
-            ready();
             app.WaitForShutdownAsync(stop).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (app.Lifetime.ApplicationStopping.IsCancellationRequested || stop.IsCancellationRequested)
+        {
         }
         finally
         {
@@ -197,7 +214,7 @@ internal static class ServiceApp
 
     private static IResult SignIn(HttpContext context, ServiceState state, Credentials request, bool initialize)
     {
-        string? session = state.SignIn(request.Code, request.Password, initialize);
+        string? session = state.SignIn(request.Code, request.Password, initialize, ResolverLogs.AuditActor.From(context));
         if (session is null)
             return Results.Unauthorized();
         SetSession(context, session);

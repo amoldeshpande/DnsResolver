@@ -6,8 +6,13 @@ internal sealed class RecentQueries
     private readonly Query?[] entries;
     private long next;
     private long dropped;
+    private readonly ResolverLogs? logs;
 
-    public RecentQueries(int capacity) => entries = new Query[capacity];
+    public RecentQueries(int capacity, ResolverLogs? logs)
+    {
+        entries = new Query[capacity];
+        this.logs = logs;
+    }
 
     public long Dropped => Interlocked.Read(ref dropped);
 
@@ -16,24 +21,30 @@ internal sealed class RecentQueries
         if (!Monitor.TryEnter(entries))
         {
             Interlocked.Increment(ref dropped);
+            if (logs is not null && (logs.QueryEnabled || decision == "Failed"))
+                logs.RecordQuery(new Query(DateTimeOffset.Now, domain, client.Address.ToString(),
+                    decision, client.Name, reason, false));
             return;
         }
 
+        Query query;
         try
         {
-            entries[(int)(next++ % entries.Length)] =
-                new Query(DateTimeOffset.UtcNow, domain, client.Address.ToString(), decision, client.Name, reason, false);
+            query = new Query(DateTimeOffset.Now, domain, client.Address.ToString(), decision, client.Name, reason, false);
+            entries[(int)(next++ % entries.Length)] = query;
         }
         finally
         {
             Monitor.Exit(entries);
         }
+        logs?.RecordQuery(query);
     }
 
     public void AddDashboardCheck(Query query)
     {
         lock (entries)
             entries[(int)(next++ % entries.Length)] = query;
+        logs?.RecordQuery(query);
     }
 
     public Query[] Read()
