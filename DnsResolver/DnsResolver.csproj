@@ -9,10 +9,12 @@
     <Nullable>enable</Nullable>
     <EnableRequestDelegateGenerator>true</EnableRequestDelegateGenerator>
     <EnableDefaultContentItems>false</EnableDefaultContentItems>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <StaticWebAssetsEnabled>false</StaticWebAssetsEnabled>
     <IsTransformWebConfigDisabled>true</IsTransformWebConfigDisabled>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="*.cs" />
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.13" />
     <EmbeddedResource Include="Dashboard.css" LogicalName="Dashboard.css" />
     <EmbeddedResource Include="ServiceCatalog.tsv" LogicalName="ServiceCatalog.tsv" />

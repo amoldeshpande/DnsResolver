@@ -186,11 +186,14 @@ internal static class DashboardRoutes
         if (!uint.TryParse(form["ttl"], out uint ttl))
             throw new ArgumentException("Enter a valid TTL in seconds.");
         string upstream = form["upstream"].ToString().Trim();
+        string[] fallbackUpstreams = form["fallbackUpstreams"].ToString().Split(
+            ['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var blocking = new BlockingResponse.BlockingSettings(form["mode"].ToString(), ttl,
             form["ipv4"].ToString().Trim(), form["ipv6"].ToString().Trim());
         ServicePolicy? services = ReadServicePolicy(form);
         string[] providers = Values(form, "provider");
-        return state.ApplyDashboardChange(edit => edit with { Upstream = upstream, Blocking = blocking,
+        return state.ApplyDashboardChange(edit => edit with { Upstream = upstream,
+            FallbackUpstreams = fallbackUpstreams, Blocking = blocking,
             GlobalServicePolicy = services, SafeSearchProviders = providers }, actor);
     }
 

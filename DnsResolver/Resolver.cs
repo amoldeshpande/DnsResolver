@@ -4,7 +4,7 @@ using System.Net.Sockets;
 
 internal sealed class Resolver
 {
-    private sealed record Configuration(DomainFilter Filter, IPEndPoint Upstream, BlockingResponse Blocking,
+    private sealed record Configuration(DomainFilter Filter, IPEndPoint[] Upstreams, BlockingResponse Blocking,
         AnswerCache Cache, long Generation, LocalRewrites? LocalRewrites);
     private Configuration configuration;
     private readonly TimeProvider clock;
@@ -29,16 +29,24 @@ internal sealed class Resolver
     }
 
     internal Resolver(DomainFilter filter, IPEndPoint upstream, BlockingResponse blocking, TimeProvider clock)
+        : this(filter, [upstream], blocking, clock)
+    {
+    }
+
+    internal Resolver(DomainFilter filter, IPEndPoint[] upstreams, BlockingResponse blocking, TimeProvider clock)
     {
         this.clock = clock;
-        configuration = new Configuration(filter, upstream, blocking, new AnswerCache(), 2, null);
+        configuration = new Configuration(filter, upstreams, blocking, new AnswerCache(), 2, null);
     }
 
     public void Update(DomainFilter rules, IPEndPoint upstream, BlockingResponse blocking)
+        => Update(rules, [upstream], blocking);
+
+    public void Update(DomainFilter rules, IPEndPoint[] upstreams, BlockingResponse blocking)
     {
         Configuration previous = Volatile.Read(ref configuration);
-        Volatile.Write(ref configuration, new Configuration(rules, upstream, blocking,
-            previous.Upstream.Equals(upstream) ? previous.Cache : new AnswerCache(), previous.Generation + 2,
+        Volatile.Write(ref configuration, new Configuration(rules, upstreams, blocking,
+            previous.Upstreams.SequenceEqual(upstreams) ? previous.Cache : new AnswerCache(), previous.Generation + 2,
             previous.LocalRewrites));
     }
 
@@ -201,7 +209,13 @@ internal sealed class Resolver
         ref QueryReason? reason, out bool responseBlocked)
     {
         responseBlocked = false;
-        int length = Exchange(active.Upstream, query, response, ref udp, tcp, end);
+        int length = 0;
+        foreach (IPEndPoint upstream in active.Upstreams)
+        {
+            length = Exchange(upstream, query, response, ref udp, tcp, end);
+            if (length > 0 && (response[3] & 15) != 2)
+                break;
+        }
         if (length == 0)
             return Error(query, response, end, 2);
 
@@ -230,7 +244,7 @@ internal sealed class Resolver
         try
         {
             Span<byte> upstream = buffer.AsSpan(0, response.Length);
-            int length = Exchange(active.Upstream, target, upstream, ref udp, tcp, targetEnd);
+            int length = ExchangeUpstreams(active.Upstreams, target, upstream, ref udp, tcp, targetEnd);
             return length == 0
                 ? Error(query, response, end, 2)
                 : RewriteResponse.Alias(query, response, end, alias, upstream[..length], targetEnd, active.Blocking.Ttl, tcp);
@@ -239,6 +253,19 @@ internal sealed class Resolver
         {
             System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
         }
+    }
+
+    private static int ExchangeUpstreams(IPEndPoint[] upstreams, Span<byte> query, Span<byte> response,
+        ref Socket? udp, bool tcp, int end)
+    {
+        int length = 0;
+        foreach (IPEndPoint upstream in upstreams)
+        {
+            length = Exchange(upstream, query, response, ref udp, tcp, end);
+            if (length > 0 && (response[3] & 15) != 2)
+                break;
+        }
+        return length;
     }
 
     private static int Exchange(IPEndPoint endpoint, Span<byte> query, Span<byte> response,

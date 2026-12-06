@@ -108,6 +108,7 @@ $rules = @(
     '@@||192.0.2.78^',
     '||hint-rewrite.parity.example^$dnsrewrite=hint-v4.parity.example',
     '||typed-aaaa.parity.example^$dnstype=AAAA',
+    '||typed-caa.parity.example^$dnstype=CAA',
     '||typed-list.parity.example^$dnstype=a|aaaa',
     '||typed-exclude.parity.example^$dnstype=~A|~CNAME',
     '||typed-mixed.parity.example^$dnstype=~AAAA|A',
@@ -338,17 +339,21 @@ $listUpdated = [DateTimeOffset]::UtcNow
 $remoteAllowlist = @(
     'allowlist-block.parity.example',
     '@@||allowlist-rewrite.parity.example^',
-    '||allowlist-device.parity.example^$client=127.0.0.2'
+    '||allowlist-device.parity.example^$client=127.0.0.2',
+    'downloaded-allow-only.parity.example',
+    'downloaded-list-conflict.parity.example'
 ) -join [Environment]::NewLine
-$allowFiles = Join-Path $run 'data/filters'
-New-Item -ItemType Directory -Force $allowFiles | Out-Null
-$remoteAllowlist | Set-Content -Encoding ascii (Join-Path $allowFiles '1.txt')
+$remoteBlocklist = "||list-only.parity.example^`n||downloaded-list-conflict.parity.example^"
+$filterFiles = Join-Path $run 'data/filters'
+New-Item -ItemType Directory -Force $filterFiles | Out-Null
+$remoteAllowlist | Set-Content -Encoding ascii (Join-Path $filterFiles '1.txt')
+$remoteBlocklist | Set-Content -Encoding ascii (Join-Path $filterFiles '2.txt')
 $customRules = $rules | Where-Object { $_ -ne $remoteRewrite }
 @{Settings=@{Upstream='127.0.0.1:15654';CustomRules=($customRules -join [Environment]::NewLine);
     Clients=$registrations;GlobalServicePolicy=$globalServicePolicy;SafeSearchProviders=$safeSearchProviders};
     Lists=@(
         @{Id=$blockListId;Url='https://127.0.0.1:1/block.txt';Allowlist=$false;Enabled=$true;Updated=$listUpdated;
-            Rules=($remoteRewrite + "`n||list-only.parity.example^");LastAttempt=$listUpdated.AddHours(-2)},
+            Rules=($remoteRewrite + "`n" + $remoteBlocklist);LastAttempt=$listUpdated.AddHours(-2)},
         @{Id=$allowListId;Url='https://127.0.0.1:1/allow.txt';Allowlist=$true;Enabled=$true;Updated=$listUpdated;
             Rules=$remoteAllowlist}
     );
@@ -407,7 +412,11 @@ filtering:
     ids: [steam]
     schedule:
       time_zone: UTC
-filters: []
+filters:
+  - enabled: true
+    url: https://blocklist.parity.example/rules.txt
+    name: Parity blocklist
+    id: 2
 whitelist_filters:
   - enabled: true
     url: https://allowlist.parity.example/rules.txt
@@ -592,7 +601,7 @@ function Invoke-SyntheticUpstream {
         return $forwarded
     }
 }
-function Invoke-DnsQuery([int]$Port,[string]$Domain,[byte]$Type,[string]$Source,[switch]$Tcp,
+function Invoke-DnsQuery([int]$Port,[string]$Domain,[uint16]$Type,[string]$Source,[switch]$Tcp,
     [switch]$Authority,[switch]$Cacheable) {
     $address = [Net.IPAddress]::Parse($Source)
     $endpoint = [Net.IPEndPoint]::new($address,0)
@@ -612,7 +621,7 @@ function Invoke-DnsQuery([int]$Port,[string]$Domain,[byte]$Type,[string]$Source,
             $request.Add([byte]$label.Length)
             $request.AddRange([Text.Encoding]::ASCII.GetBytes($label))
         }
-        $request.AddRange([byte[]]@(0,0,$Type,0,1))
+        $request.AddRange([byte[]]@(0,($Type -shr 8),($Type -band 255),0,1))
         $packet = $request.ToArray()
         $forwarded = '-'
         $client.Client.ReceiveTimeout = 1000
@@ -717,7 +726,8 @@ try {
         'hint-v4:65','hint-v4:64','hint-v6:65','hint-v6:64','hint-mixed:65','hint-allow-first:65',
         'hint-block-first:65','hint-none:65','hint-alias-mode:65','hint-allowed:65','hint-allow-query:65',
         'hint-rewrite:65','hint-rewrite:64',
-        'typed-aaaa','typed-aaaa:28','typed-list','typed-list:28','typed-list:5','typed-exclude','typed-exclude:5',
+        'typed-aaaa','typed-aaaa:28','typed-caa','typed-caa:257','control:257',
+        'typed-list','typed-list:28','typed-list:5','typed-exclude','typed-exclude:5',
         'typed-exclude:28','typed-mixed','typed-mixed:28','typed-mixed:5','typed-unknown','typed-exception',
         'typed-exception:28','typed-important','typed-important:28','typed-important:5','typed-disabled',
         'typed-disabled:28','typed-disabled-exception','typed-disabled-important','typed-disable-case:28',
@@ -795,9 +805,24 @@ try {
         $source = if ($clientParts.Length -eq 2) { $clientParts[1] } else { '127.0.0.1' }
         $parts = $clientParts[0].Split(':')
         $domain = "$($parts[0]).parity.example"
-        $type = if ($parts.Length -eq 2) { [byte]$parts[1] } else { [byte]1 }
+        $type = if ($parts.Length -eq 2) { [uint16]$parts[1] } else { [uint16]1 }
         [pscustomobject]@{Stage='Initial';Domain=$domain;Type=$type;Source=$source;
             AdGuard=(Invoke-DnsQuery 15653 $domain $type $source);Resolver=(Invoke-DnsQuery 15655 $domain $type $source)}
+    }
+    $results += foreach ($case in @(
+        @{Domain='downloaded-allow-only.parity.example';Allowed=$true},
+        @{Domain='downloaded-list-conflict.parity.example';Allowed=$true},
+        @{Domain='child.downloaded-list-conflict.parity.example';Allowed=$false}
+    )) {
+        foreach ($tcp in $false,$true) {
+            $domain = $case.Domain
+            $actual = Invoke-DnsQuery 15655 $domain 1 '127.0.0.1' -Tcp:$tcp
+            $expected = if ($case.Allowed) { "0/${domain}:1:60=192.0.2.1/$domain" } else { '3//-' }
+            if ($actual -cne $expected) { throw "Unexpected downloaded list result for ${domain}: $actual" }
+            [pscustomobject]@{Stage=if ($tcp) {'Downloaded lists TCP'} else {'Downloaded lists UDP'};
+                Domain=$domain;Type=1;Source='127.0.0.1';
+                AdGuard=(Invoke-DnsQuery 15653 $domain 1 '127.0.0.1' -Tcp:$tcp);Resolver=$actual}
+        }
     }
     $results += foreach ($case in @(
         @{Name='rewrite-disable';Source='127.0.0.1';Address='192.0.2.52';Ttl=10},
@@ -997,6 +1022,7 @@ try {
     foreach ($case in @(
         @{Domain=$domain;Type=1;Decision='Blocked';Origin='https://127.0.0.1:1/block.txt';Rule='||list-only.parity.example^'},
         @{Domain='allowlist-block.parity.example';Type=1;Decision='Allowed';Origin='https://127.0.0.1:1/allow.txt';Rule='allowlist-block.parity.example'},
+        @{Domain='downloaded-allow-only.parity.example';Type=1;Decision='Allowed';Origin='https://127.0.0.1:1/allow.txt';Rule='downloaded-allow-only.parity.example'},
         @{Domain='allowed.blocked.parity.example';Type=1;Decision='Allowed';Origin='Custom rules';Rule='@@||allowed.blocked.parity.example^'},
         @{Domain='named-range.parity.example';Type=1;Decision='Blocked';Origin='Custom rules';Rule='||named-range.parity.example^$client=''Work Group'''},
         @{Domain='block-answer.parity.example';Type=1;Decision='Blocked by upstream answer';Origin='Custom rules';

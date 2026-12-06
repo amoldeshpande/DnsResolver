@@ -363,7 +363,9 @@ internal static class Dashboard
         return $"""
             <form method="post" action="/dashboard/settings/save">
             <section class="panel"><h2>DNS resolver</h2>
-            {Field("Upstream IP and port", "upstream", edit.Upstream, "text", "required")}
+            {Field("Primary DNS server IP and port", "upstream", edit.Upstream, "text", "required")}
+            <label class="field">Fallback DNS servers, one IP and port per line
+              <textarea name="fallbackUpstreams" rows="3">{Escape(string.Join(Environment.NewLine, edit.FallbackUpstreams ?? []))}</textarea></label>
             <label class="field">Blocking response<select name="mode">{Options([("nxdomain", "NXDOMAIN"), ("refused", "REFUSED"),
                 ("null_ip", "Zero IP address"), ("custom_ip", "Custom IP address"), ("default", "Use hosts-file addresses")], blocking.Mode)}</select></label>
             <div class="form-grid">{Field("Custom IPv4 address", "ipv4", blocking.Ipv4, "text", "")}

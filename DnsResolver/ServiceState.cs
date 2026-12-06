@@ -6,7 +6,7 @@ using System.Text.Json;
 
 internal sealed class ServiceState : IDisposable
 {
-    internal sealed record Edit(string Upstream, string CustomRules, ClientRegistration[]? Clients,
+    internal sealed record Edit(string Upstream, string[]? FallbackUpstreams, string CustomRules, ClientRegistration[]? Clients,
         ServicePolicy? GlobalServicePolicy, BlockingResponse.BlockingSettings? Blocking, string[]? SafeSearchProviders);
     internal sealed record Data(Edit Settings, string? Salt, string? Password, LocalRewrites.Entry[]? Rewrites,
         FilterLists.StoredList[]? Lists, int ListRefreshHours, bool QueryLogging, int LogRetentionDays);
@@ -42,15 +42,16 @@ internal sealed class ServiceState : IDisposable
         listErrorPath = Path.Combine(directory, "filter-list-error.log");
         data = File.Exists(path)
             ? JsonSerializer.Deserialize(File.ReadAllText(path), DiskJson.Default.Data) ?? throw new IOException("Invalid state.json.")
-            : new Data(new Edit("1.1.1.1:53", "", [], null, BlockingResponse.DefaultSettings, null), null, null, null, [], 0, false, 14);
+            : new Data(new Edit("1.1.1.1:53", [], "", [], null, BlockingResponse.DefaultSettings, null), null, null, null, [], 0, false, 14);
         ClientRegistration[] registrations = data.Settings.Clients ?? [];
         data = data with { Settings = data.Settings with
-            { Clients = registrations, Blocking = data.Settings.Blocking ?? BlockingResponse.DefaultSettings } };
+            { Clients = registrations, Blocking = data.Settings.Blocking ?? BlockingResponse.DefaultSettings,
+                FallbackUpstreams = data.Settings.FallbackUpstreams ?? [] } };
         Logs.QueryEnabled = data.QueryLogging;
         Logs.RetentionDays = data.LogRetentionDays is >= 1 and <= 365 ? data.LogRetentionDays : 14;
         var filter = Compile(data.Settings.CustomRules, data.Lists ?? [],
             new NamedClients(registrations, data.Settings.GlobalServicePolicy, data.Settings.SafeSearchProviders));
-        Resolver = new Resolver(filter, ParseUpstream(data.Settings.Upstream),
+        Resolver = new Resolver(filter, ParseUpstreams(data.Settings),
             new BlockingResponse(data.Settings.Blocking!), TimeProvider.System);
         if (data.Rewrites is { Length: > 0 } rewrites)
             Resolver.UpdateLocalRewrites(new LocalRewrites(rewrites));
@@ -120,6 +121,8 @@ internal sealed class ServiceState : IDisposable
         var changes = new List<string>();
         if (before.Upstream != after.Upstream)
             changes.Add($"Upstream {before.Upstream} -> {after.Upstream}");
+        if (!(before.FallbackUpstreams ?? []).SequenceEqual(after.FallbackUpstreams ?? [], StringComparer.Ordinal))
+            changes.Add("Fallback DNS servers changed");
         if (before.Blocking != after.Blocking)
             changes.Add($"Blocking {before.Blocking} -> {after.Blocking}");
         if (before.CustomRules != after.CustomRules)
@@ -332,21 +335,21 @@ internal sealed class ServiceState : IDisposable
         return true;
     }
 
-    private (Edit Edit, IPEndPoint Upstream, NamedClients Clients, BlockingResponse Blocking) Prepare(Edit edit)
+    private (Edit Edit, IPEndPoint[] Upstreams, NamedClients Clients, BlockingResponse Blocking) Prepare(Edit edit)
     {
         ArgumentNullException.ThrowIfNull(edit.CustomRules);
-        IPEndPoint upstream = ParseUpstream(edit.Upstream);
+        IPEndPoint[] upstreams = ParseUpstreams(edit);
         if (edit.CustomRules.Length > 262144)
             throw new ArgumentException("Use up to 256 KiB of custom rules.");
         edit = edit with { Clients = edit.Clients ?? Settings.Clients ?? [],
             Blocking = edit.Blocking ?? Settings.Blocking ?? BlockingResponse.DefaultSettings };
         var clients = new NamedClients(edit.Clients, edit.GlobalServicePolicy, edit.SafeSearchProviders);
-        return (edit, upstream, clients, new BlockingResponse(edit.Blocking));
+        return (edit, upstreams, clients, new BlockingResponse(edit.Blocking));
     }
 
-    private void ApplySettings((Edit Edit, IPEndPoint Upstream, NamedClients Clients, BlockingResponse Blocking) prepared, ResolverLogs.AuditActor actor)
+    private void ApplySettings((Edit Edit, IPEndPoint[] Upstreams, NamedClients Clients, BlockingResponse Blocking) prepared, ResolverLogs.AuditActor actor)
     {
-        var (edit, upstream, clients, blocking) = prepared;
+        var (edit, upstreams, clients, blocking) = prepared;
         Volatile.Write(ref status, status with { Message = "Updating" });
         DomainFilter compiled = Compile(edit.CustomRules, data.Lists ?? [], clients);
         lock (gate)
@@ -354,7 +357,7 @@ internal sealed class ServiceState : IDisposable
             Logs.Change(actor, "Resolver settings", DescribeChanges(data.Settings, edit), () =>
             {
                 Save(data with { Settings = edit });
-                Resolver.Update(compiled, upstream, blocking);
+                Resolver.Update(compiled, upstreams, blocking);
             });
         }
         Volatile.Write(ref status, FilterStatus("Applied", compiled));
@@ -442,7 +445,7 @@ internal sealed class ServiceState : IDisposable
                 Logs.Change(actor, "Filter list " + action, detail, () =>
                 {
                     Save(data with { Lists = entries });
-                    Resolver.Update(compiled, ParseUpstream(edit.Upstream), new BlockingResponse(edit.Blocking!));
+                    Resolver.Update(compiled, ParseUpstreams(edit), new BlockingResponse(edit.Blocking!));
                 });
             }
             Volatile.Write(ref status, FilterStatus("Applied", compiled));
@@ -495,6 +498,21 @@ internal sealed class ServiceState : IDisposable
         if (endpoint.Port == dnsPort && dnsAddresses.Contains(endpoint.Address))
             throw new ArgumentException("The upstream must differ from the local DNS listener.");
         return endpoint;
+    }
+
+    private IPEndPoint[] ParseUpstreams(Edit edit)
+    {
+        var upstreams = new List<IPEndPoint> { ParseUpstream(edit.Upstream) };
+        foreach (string fallback in edit.FallbackUpstreams ?? [])
+        {
+            IPEndPoint endpoint = ParseUpstream(fallback);
+            if (upstreams.Contains(endpoint))
+                throw new ArgumentException("Upstream servers must be unique.");
+            upstreams.Add(endpoint);
+        }
+        if (upstreams.Count > 8)
+            throw new ArgumentException("Use up to eight upstream servers, including the primary server.");
+        return upstreams.ToArray();
     }
 
     private void Save(Data updated)
