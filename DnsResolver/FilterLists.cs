@@ -8,8 +8,6 @@ internal static class FilterLists
     internal sealed record Row(Guid Id, string Url, bool Allowlist, bool Enabled, DateTimeOffset? Updated, string? Error);
     internal sealed record RefreshSchedule(int Hours);
 
-    public const int MaxBytes = 32 * 1024 * 1024;
-
     public static bool IsDue(StoredList entry, int hours, DateTimeOffset now) =>
         entry.Enabled && hours is >= 1 and <= 168 &&
         (entry.LastAttempt ?? entry.Updated ?? DateTimeOffset.MinValue) <= now.AddHours(-hours);
@@ -28,15 +26,13 @@ internal static class FilterLists
             yield return line.TrimStart('\uFEFF');
     }
 
-    public static StoredList Refresh(StoredList entry, StoredList[] entries, HttpClient client, CancellationToken stop,
+    public static StoredList Refresh(StoredList entry, HttpClient client, CancellationToken stop,
         out Exception? failure)
     {
         failure = null;
         try
         {
-            int remaining = MaxBytes - entries.Where(other => other.Id != entry.Id)
-                .Sum(static other => Encoding.UTF8.GetByteCount(other.Rules));
-            string rules = Download(entry.Url, remaining, client, stop);
+            string rules = Download(entry.Url, client, stop);
             var filter = new DomainFilter(Lines(rules), NamedClients.Empty);
             if (entry.Allowlist ? filter.RuleCount == filter.Rewrites.Count : filter.RuleCount == 0)
                 throw new IOException("The download contained no supported rules.");
@@ -52,7 +48,7 @@ internal static class FilterLists
         }
     }
 
-    private static string Download(string url, int remaining, HttpClient client, CancellationToken stop)
+    private static string Download(string url, HttpClient client, CancellationToken stop)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
@@ -65,14 +61,8 @@ internal static class FilterLists
         int length;
         while ((length = input.ReadAsync(buffer.AsMemory(), timeout.Token).AsTask().GetAwaiter().GetResult()) > 0)
         {
-            if (length > remaining)
-                throw new IOException("Combined filter lists exceed 32 MiB.");
             output.Write(buffer, 0, length);
-            remaining -= length;
         }
-        string rules = Encoding.UTF8.GetString(output.GetBuffer(), 0, (int)output.Length);
-        if (Encoding.UTF8.GetByteCount(rules) > output.Length + remaining)
-            throw new IOException("Combined filter lists exceed 32 MiB.");
-        return rules;
+        return Encoding.UTF8.GetString(output.GetBuffer(), 0, (int)output.Length);
     }
 }

@@ -386,8 +386,6 @@ internal sealed class ServiceState : IDisposable
             int index = Array.FindIndex(entries, entry => entry.Id == change.Id);
             if (change.Action == "add")
             {
-                if (entries.Length >= 8)
-                    throw new ArgumentException("Use up to eight filter lists.");
                 if (!Uri.TryCreate(change.Url?.Trim(), UriKind.Absolute, out Uri? uri) || uri.Scheme != "https" ||
                     uri.UserInfo.Length != 0 || uri.Fragment.Length != 0 || uri.AbsoluteUri.Length > 2048)
                     throw new ArgumentException("Enter an HTTPS list URL without credentials or a fragment.");
@@ -425,7 +423,7 @@ internal sealed class ServiceState : IDisposable
                 entries[index] = entries[index] with { Enabled = action == "enable" };
             else
             {
-                entries[index] = FilterLists.Refresh(entries[index], entries, client, stop.Token, out Exception? failure)
+                entries[index] = FilterLists.Refresh(entries[index], client, stop.Token, out Exception? failure)
                     with { LastAttempt = DateTimeOffset.UtcNow };
                 if (failure is not null && !stop.IsCancellationRequested)
                 {

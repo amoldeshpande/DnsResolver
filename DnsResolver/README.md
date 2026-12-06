@@ -72,7 +72,7 @@ The script stops and removes the `adguard` service and removes the firewall rule
 
 The dashboard accepts an upstream IP and port, HTTPS list URLs, and custom rules. Apply queues a background download and compile. A failed update leaves the last working configuration and rules active. Recent queries are held in memory. Edit `data/listeners.json` and restart the service to change the bind addresses or ports. The installer waits for the dashboard to answer before printing its URL. Use `data/startup-error.txt` to diagnose a service startup failure, including a DNS port conflict.
 
-In **Filtering > Filter lists**, enter an HTTPS URL, choose **Blocklist** or **Allowlist**, and select **Add list**. Each list has its own refresh, enable or disable, and remove controls. A failed refresh keeps the last successful copy and its update time. Saving other settings uses the stored copies. Up to eight lists can be configured.
+In **Filtering > Filter lists**, enter an HTTPS URL, choose **Blocklist** or **Allowlist**, and select **Add list**. There is no fixed list-count or downloaded-data limit. Each list has its own refresh, enable or disable, and remove controls. A failed refresh keeps the last successful copy and its update time. Saving other settings uses the stored copies.
 
 On refresh failure, the list row shows the exception messages. Select **View refresh log** to read the full exception from the latest failure. The same log is in `data/filter-list-error.log` beside the resolver executable.
 
