@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -67,7 +68,7 @@ internal sealed class ServiceState : IDisposable
         Logs.RetentionDays = data.LogRetentionDays is >= 1 and <= 365 ? data.LogRetentionDays : 14;
         var filter = Compile(data.Settings.CustomRules, data.Lists ?? [], data.SafeBrowsingLists ?? [],
             new NamedClients(registrations, data.Settings.GlobalServicePolicy, data.Settings.SafeSearchProviders));
-        Resolver = new Resolver(filter, ParseUpstreams(data.Settings),
+        Resolver = new Resolver(filter, ParseUpstreams(data.Settings, [], false),
             new BlockingResponse(data.Settings.Blocking!), TimeProvider.System, data.Settings.DisableIpv6);
         if (data.Rewrites is { Length: > 0 } rewrites)
             Resolver.UpdateLocalRewrites(new LocalRewrites(rewrites));
@@ -370,10 +371,10 @@ internal sealed class ServiceState : IDisposable
         return true;
     }
 
-    private (Edit Edit, IPEndPoint[] Upstreams, NamedClients Clients, BlockingResponse Blocking) Prepare(Edit edit)
+    private (Edit Edit, DnsUpstream[] Upstreams, NamedClients Clients, BlockingResponse Blocking) Prepare(Edit edit)
     {
         ArgumentNullException.ThrowIfNull(edit.CustomRules);
-        IPEndPoint[] upstreams = ParseUpstreams(edit);
+        DnsUpstream[] upstreams = ParseUpstreams(edit, Resolver.Upstreams, true);
         if (edit.CustomRules.Length > 262144)
             throw new ArgumentException("Use up to 256 KiB of custom rules.");
         edit = edit with { Clients = edit.Clients ?? Settings.Clients ?? [],
@@ -382,7 +383,7 @@ internal sealed class ServiceState : IDisposable
         return (edit, upstreams, clients, new BlockingResponse(edit.Blocking));
     }
 
-    private void ApplySettings((Edit Edit, IPEndPoint[] Upstreams, NamedClients Clients, BlockingResponse Blocking) prepared, ResolverLogs.AuditActor actor)
+    private void ApplySettings((Edit Edit, DnsUpstream[] Upstreams, NamedClients Clients, BlockingResponse Blocking) prepared, ResolverLogs.AuditActor actor)
     {
         var (edit, upstreams, clients, blocking) = prepared;
         Volatile.Write(ref status, status with { Message = "Updating" });
@@ -507,7 +508,7 @@ internal sealed class ServiceState : IDisposable
                 Logs.Change(actor, "Safe Browsing " + action, detail, () =>
                 {
                     Save(data with { SafeBrowsingLists = entries });
-                    Resolver.Update(compiled, ParseUpstreams(edit), new BlockingResponse(edit.Blocking!), edit.DisableIpv6);
+                    Resolver.Update(compiled, ParseUpstreams(edit, Resolver.Upstreams, true), new BlockingResponse(edit.Blocking!), edit.DisableIpv6);
                 });
             }
             Volatile.Write(ref status, FilterStatus("Applied", compiled));
@@ -585,7 +586,7 @@ internal sealed class ServiceState : IDisposable
                 Logs.Change(actor, "Filter list " + action, detail, () =>
                 {
                     Save(data with { Lists = entries });
-                    Resolver.Update(compiled, ParseUpstreams(edit), new BlockingResponse(edit.Blocking!), edit.DisableIpv6);
+                    Resolver.Update(compiled, ParseUpstreams(edit, Resolver.Upstreams, true), new BlockingResponse(edit.Blocking!), edit.DisableIpv6);
                 });
             }
             Volatile.Write(ref status, FilterStatus("Applied", compiled));
@@ -635,30 +636,74 @@ internal sealed class ServiceState : IDisposable
         new(message, filter.RuleCount + (filter.Allowlist?.RuleCount ?? 0),
             filter.Unsupported + (filter.Allowlist?.Unsupported ?? 0));
 
-    private IPEndPoint ParseUpstream(string value)
+    private DnsUpstream ParseUpstream(string value, bool requireAddress)
     {
+        if (value.StartsWith("tls://", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!Uri.TryCreate(value, UriKind.Absolute, out Uri? uri) || uri.Scheme != "tls" || uri.UserInfo.Length != 0 ||
+                uri.AbsolutePath != "/" || uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
+                Uri.CheckHostName(uri.DnsSafeHost) != UriHostNameType.Dns)
+                throw new ArgumentException("Use tls://server-name for DNS-over-TLS, optionally followed by :port.");
+
+            string serverName = uri.IdnHost;
+            int port = uri.IsDefaultPort ? 853 : uri.Port;
+            if (IPAddress.TryParse(serverName, out _) || port is < 1 or > ushort.MaxValue)
+                throw new ArgumentException("DNS-over-TLS requires a DNS server name and a valid port.");
+
+            IPAddress[] resolved;
+            try
+            {
+                resolved = Dns.GetHostAddresses(serverName);
+            }
+            catch (SocketException error)
+            {
+                if (requireAddress)
+                    throw new ArgumentException($"Could not resolve DNS-over-TLS server '{serverName}': {error.Message}");
+                resolved = [];
+            }
+            if (requireAddress && resolved.Length == 0)
+                throw new ArgumentException($"Could not resolve DNS-over-TLS server '{serverName}'.");
+
+            IPEndPoint[] addresses = resolved.Select(address => new IPEndPoint(address, port)).ToArray();
+            ValidateUpstreamAddresses(addresses);
+            return new DnsUpstream(value, serverName, port, addresses);
+        }
+
         if (!IPEndPoint.TryParse(value, out IPEndPoint? endpoint) || endpoint.Port == 0 ||
             endpoint.Address.Equals(IPAddress.Any) || endpoint.Address.Equals(IPAddress.IPv6Any))
-            throw new ArgumentException("Use an upstream IP and port, for example 1.1.1.1:53.");
-        if (endpoint.Port == dnsPort && dnsAddresses.Contains(endpoint.Address))
-            throw new ArgumentException("The upstream must differ from the local DNS listener.");
-        return endpoint;
+            throw new ArgumentException("Use an IP and port for plain DNS, or tls://server-name for DNS-over-TLS.");
+        ValidateUpstreamAddresses([endpoint]);
+        return DnsUpstream.Plain(endpoint);
     }
 
-    private IPEndPoint[] ParseUpstreams(Edit edit)
+    private void ValidateUpstreamAddresses(IPEndPoint[] addresses)
     {
-        var upstreams = new List<IPEndPoint> { ParseUpstream(edit.Upstream) };
+        if (addresses.Any(endpoint => endpoint.Port == dnsPort && dnsAddresses.Contains(endpoint.Address)))
+            throw new ArgumentException("The upstream must differ from the local DNS listener.");
+    }
+
+    private DnsUpstream[] ParseUpstreams(Edit edit, DnsUpstream[] existing, bool requireAddress)
+    {
+        DnsUpstream Parse(string value) => existing.FirstOrDefault(upstream => upstream.Setting == value)
+            ?? ParseUpstream(value, requireAddress);
+
+        var upstreams = new List<DnsUpstream> { Parse(edit.Upstream) };
         foreach (string fallback in edit.FallbackUpstreams ?? [])
         {
-            IPEndPoint endpoint = ParseUpstream(fallback);
-            if (upstreams.Contains(endpoint))
+            DnsUpstream upstream = Parse(fallback);
+            if (upstreams.Any(existingUpstream => SameUpstream(existingUpstream, upstream)))
                 throw new ArgumentException("Upstream servers must be unique.");
-            upstreams.Add(endpoint);
+            upstreams.Add(upstream);
         }
         if (upstreams.Count > 8)
             throw new ArgumentException("Use up to eight upstream servers, including the primary server.");
         return upstreams.ToArray();
     }
+
+    private static bool SameUpstream(DnsUpstream left, DnsUpstream right) =>
+        left.UsesTls && right.UsesTls
+            ? left.Port == right.Port && string.Equals(left.ServerName, right.ServerName, StringComparison.OrdinalIgnoreCase)
+            : !left.UsesTls && !right.UsesTls && left.Addresses[0].Equals(right.Addresses[0]);
 
     private void Save(Data updated)
     {

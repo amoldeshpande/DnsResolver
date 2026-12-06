@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Net;
-using System.Net.Sockets;
 
 internal static class DomainCheck
 {
@@ -28,24 +27,20 @@ internal static class DomainCheck
         query[^1] = 1;
 
         var capture = new RecentQueries(1, null);
-        Socket? udp = null;
+        using var upstream = new DnsUpstreamSession();
         Span<byte> response = stackalloc byte[512];
-        try
+        resolver.Resolve(query, response, upstream, false, false, capture, client);
+        if ((response[2] & 2) != 0)
         {
-            resolver.Resolve(query, response, ref udp, false, false, capture, client);
-            if ((response[2] & 2) != 0)
+            byte[] full = System.Buffers.ArrayPool<byte>.Shared.Rent(65535);
+            try
             {
-                byte[] full = System.Buffers.ArrayPool<byte>.Shared.Rent(65535);
-                try
-                {
-                    resolver.Resolve(query, full.AsSpan(0, 65535), ref udp, false, true, capture, client);
-                    return Read(full);
-                }
-                finally { System.Buffers.ArrayPool<byte>.Shared.Return(full); }
+                resolver.Resolve(query, full.AsSpan(0, 65535), upstream, false, true, capture, client);
+                return Read(full);
             }
-            return Read(response);
+            finally { System.Buffers.ArrayPool<byte>.Shared.Return(full); }
         }
-        finally { udp?.Dispose(); }
+        return Read(response);
 
         Result Read(ReadOnlySpan<byte> packet)
         {

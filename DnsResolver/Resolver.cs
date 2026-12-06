@@ -4,7 +4,7 @@ using System.Net.Sockets;
 
 internal sealed class Resolver
 {
-    private sealed record Configuration(DomainFilter Filter, IPEndPoint[] Upstreams, BlockingResponse Blocking,
+    private sealed record Configuration(DomainFilter Filter, DnsUpstream[] Upstreams, BlockingResponse Blocking,
         AnswerCache Cache, long Generation, LocalRewrites? LocalRewrites, bool DisableIpv6);
     private Configuration configuration;
     private readonly TimeProvider clock;
@@ -24,21 +24,29 @@ internal sealed class Resolver
     public void SetFilteringPause(int seconds) =>
         Volatile.Write(ref filteringPausedUntil, seconds == 0 ? 0 : Environment.TickCount64 + seconds * 1000L);
 
+    internal DnsUpstream[] Upstreams => Volatile.Read(ref configuration).Upstreams;
+
     public Resolver(DomainFilter filter, IPEndPoint upstream) : this(filter, upstream, BlockingResponse.Default, TimeProvider.System)
     {
     }
 
     internal Resolver(DomainFilter filter, IPEndPoint upstream, BlockingResponse blocking, TimeProvider clock)
-        : this(filter, [upstream], blocking, clock)
+        : this(filter, [DnsUpstream.Plain(upstream)], blocking, clock, false)
     {
     }
 
     internal Resolver(DomainFilter filter, IPEndPoint[] upstreams, BlockingResponse blocking, TimeProvider clock)
-        : this(filter, upstreams, blocking, clock, false)
+        : this(filter, upstreams.Select(DnsUpstream.Plain).ToArray(), blocking, clock, false)
     {
     }
 
     internal Resolver(DomainFilter filter, IPEndPoint[] upstreams, BlockingResponse blocking, TimeProvider clock,
+        bool disableIpv6)
+        : this(filter, upstreams.Select(DnsUpstream.Plain).ToArray(), blocking, clock, disableIpv6)
+    {
+    }
+
+    internal Resolver(DomainFilter filter, DnsUpstream[] upstreams, BlockingResponse blocking, TimeProvider clock,
         bool disableIpv6)
     {
         this.clock = clock;
@@ -49,9 +57,13 @@ internal sealed class Resolver
         => Update(rules, [upstream], blocking);
 
     public void Update(DomainFilter rules, IPEndPoint[] upstreams, BlockingResponse blocking)
-        => Update(rules, upstreams, blocking, Volatile.Read(ref configuration).DisableIpv6);
+        => Update(rules, upstreams.Select(DnsUpstream.Plain).ToArray(), blocking,
+            Volatile.Read(ref configuration).DisableIpv6);
 
     public void Update(DomainFilter rules, IPEndPoint[] upstreams, BlockingResponse blocking, bool disableIpv6)
+        => Update(rules, upstreams.Select(DnsUpstream.Plain).ToArray(), blocking, disableIpv6);
+
+    public void Update(DomainFilter rules, DnsUpstream[] upstreams, BlockingResponse blocking, bool disableIpv6)
     {
         Configuration previous = Volatile.Read(ref configuration);
         Volatile.Write(ref configuration, new Configuration(rules, upstreams, blocking,
@@ -61,10 +73,11 @@ internal sealed class Resolver
 
     public void UpdateLocalRewrites(LocalRewrites rewrites) =>
         Volatile.Write(ref configuration, Volatile.Read(ref configuration) with { LocalRewrites = rewrites });
-    public int Resolve(Span<byte> query, Span<byte> response, ref Socket? udp,
+    public int Resolve(Span<byte> query, Span<byte> response, DnsUpstreamSession upstream,
         bool localOnly, bool tcp, RecentQueries? log, IPAddress client)
     {
         Configuration active = Volatile.Read(ref configuration);
+        upstream.Configure(active.Upstreams);
         ClientIdentity identity = active.Filter.Clients.Identify(client);
         int length = TryLocal(active, query, response, identity, out int end, out bool cacheable,
             out string? name, out string decision, out RewriteRules.Record? alias,
@@ -73,9 +86,9 @@ internal sealed class Resolver
         {
             bool responseBlocked = false;
             length = alias is null
-                ? Forward(active, query, response, ref udp, tcp, end, cacheable, skipResponseFilter, identity,
+                ? Forward(active, query, response, upstream, tcp, end, cacheable, skipResponseFilter, identity,
                     log is not null, ref reason, out responseBlocked)
-                : ForwardAlias(active, query, response, ref udp, tcp, end, alias);
+                : ForwardAlias(active, query, response, upstream, tcp, end, alias);
             decision = responseBlocked ? "Blocked by upstream answer" :
                 (response[3] & 15) == 2 ? "Failed" : decision == "Cached" ? "Forwarded" : decision;
         }
@@ -221,15 +234,15 @@ internal sealed class Resolver
         return length > 0 ? length : -1;
     }
 
-    private static int Forward(Configuration active, Span<byte> query, Span<byte> response, ref Socket? udp,
+    private static int Forward(Configuration active, Span<byte> query, Span<byte> response, DnsUpstreamSession upstream,
         bool tcp, int end, bool cacheable, bool skipResponseFilter, ClientIdentity client, bool capture,
         ref QueryReason? reason, out bool responseBlocked)
     {
         responseBlocked = false;
         int length = 0;
-        foreach (IPEndPoint upstream in active.Upstreams)
+        foreach (DnsUpstream server in active.Upstreams)
         {
-            length = Exchange(upstream, query, response, ref udp, tcp, end);
+            length = Exchange(server, query, response, upstream, tcp, end);
             if (length > 0 && (response[3] & 15) != 2)
                 break;
         }
@@ -252,7 +265,7 @@ internal sealed class Resolver
     }
 
     private static int ForwardAlias(Configuration active, ReadOnlySpan<byte> query, Span<byte> response,
-        ref Socket? udp, bool tcp, int end, RewriteRules.Record alias)
+        DnsUpstreamSession upstream, bool tcp, int end, RewriteRules.Record alias)
     {
         int targetEnd = 12 + alias.Data.Length + 4;
         Span<byte> target = stackalloc byte[targetEnd];
@@ -263,11 +276,11 @@ internal sealed class Resolver
         byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(response.Length);
         try
         {
-            Span<byte> upstream = buffer.AsSpan(0, response.Length);
-            int length = ExchangeUpstreams(active.Upstreams, target, upstream, ref udp, tcp, targetEnd);
+            Span<byte> upstreamResponse = buffer.AsSpan(0, response.Length);
+            int length = ExchangeUpstreams(active.Upstreams, target, upstreamResponse, upstream, tcp, targetEnd);
             return length == 0
                 ? Error(query, response, end, 2)
-                : RewriteResponse.Alias(query, response, end, alias, upstream[..length], targetEnd, active.Blocking.Ttl, tcp);
+                : RewriteResponse.Alias(query, response, end, alias, upstreamResponse[..length], targetEnd, active.Blocking.Ttl, tcp);
         }
         finally
         {
@@ -275,32 +288,32 @@ internal sealed class Resolver
         }
     }
 
-    private static int ExchangeUpstreams(IPEndPoint[] upstreams, Span<byte> query, Span<byte> response,
-        ref Socket? udp, bool tcp, int end)
+    private static int ExchangeUpstreams(DnsUpstream[] upstreams, Span<byte> query, Span<byte> response,
+        DnsUpstreamSession upstream, bool tcp, int end)
     {
         int length = 0;
-        foreach (IPEndPoint upstream in upstreams)
+        foreach (DnsUpstream server in upstreams)
         {
-            length = Exchange(upstream, query, response, ref udp, tcp, end);
+            length = Exchange(server, query, response, upstream, tcp, end);
             if (length > 0 && (response[3] & 15) != 2)
                 break;
         }
         return length;
     }
 
-    private static int Exchange(IPEndPoint endpoint, Span<byte> query, Span<byte> response,
-        ref Socket? udp, bool tcp, int end)
+    private static int Exchange(DnsUpstream upstream, Span<byte> query, Span<byte> response,
+        DnsUpstreamSession session, bool tcp, int end)
     {
+        if (upstream.UsesTls)
+        {
+            int length = session.ExchangeTls(upstream, query, response);
+            return length > 0 && Matches(query, response[..length], end) ? length : 0;
+        }
+
+        IPEndPoint endpoint = upstream.Addresses[0];
         if (tcp)
             return ForwardTcp(endpoint, query, response, end);
-        if (udp?.RemoteEndPoint is not IPEndPoint peer || !peer.Equals(endpoint))
-        {
-            udp?.Dispose();
-            udp = new Socket(endpoint.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
-            udp.ReceiveTimeout = 500;
-            udp.Connect(endpoint);
-        }
-        return ForwardUdp(udp, query, response, end);
+        return ForwardUdp(session.UdpSocket(endpoint), query, response, end);
     }
 
     public static int Unavailable(ReadOnlySpan<byte> query, Span<byte> response)

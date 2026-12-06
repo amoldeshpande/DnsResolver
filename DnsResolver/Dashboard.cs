@@ -404,9 +404,11 @@ internal static class Dashboard
         return $"""
             <form method="post" action="/dashboard/settings/save">
             <section class="panel"><h2>DNS resolver</h2>
-            {Field("Primary DNS server IP and port", "upstream", edit.Upstream, "text", "required")}
-            <label class="field">Fallback DNS servers, one IP and port per line
-              <textarea name="fallbackUpstreams" rows="3">{Escape(string.Join(Environment.NewLine, edit.FallbackUpstreams ?? []))}</textarea></label>
+            {Field("Primary DNS upstream", "upstream", edit.Upstream, "text", "required")}
+            <p class="caption">Use an IP and port for plain DNS, such as 1.1.1.1:53, or tls://server-name for DNS-over-TLS. TLS uses port 853 unless you specify another port. The name is resolved when saved; the certificate is checked against it on connection.</p>
+            <label class="field">Fallback DNS upstreams, one per line
+              <textarea name="fallbackUpstreams" rows="3">{Escape(string.Join(Environment.NewLine, edit.FallbackUpstreams ?? []))}</textarea>
+              <small>Use the same formats as the primary upstream. Fallbacks are tried in the order listed.</small></label>
             <label class="field">Blocking response<select name="mode">{Options([("nxdomain", "NXDOMAIN"), ("refused", "REFUSED"),
                 ("null_ip", "Zero IP address"), ("custom_ip", "Custom IP address"), ("default", "Use hosts-file addresses")], blocking.Mode)}</select></label>
             <div class="form-grid">{Field("Custom IPv4 address", "ipv4", blocking.Ipv4, "text", "")}

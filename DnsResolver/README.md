@@ -70,7 +70,7 @@ The script stops and removes the `adguard` service and removes the firewall rule
 
 ## Dashboard
 
-The dashboard accepts an upstream IP and port, HTTPS list URLs, and custom rules. Apply queues a background download and compile. A failed update leaves the last working configuration and rules active. Recent queries are held in memory. Edit `data/listeners.json` and restart the service to change the bind addresses or ports. The installer waits for the dashboard to answer before printing its URL. Use `data/startup-error.txt` to diagnose a service startup failure, including a DNS port conflict.
+The dashboard accepts DNS upstreams, HTTPS list URLs, and custom rules. Apply queues a background download and compile. A failed update leaves the last working configuration and rules active. Recent queries are held in memory. Edit `data/listeners.json` and restart the service to change the bind addresses or ports. The installer waits for the dashboard to answer before printing its URL. Use `data/startup-error.txt` to diagnose a service startup failure, including a DNS port conflict.
 
 In **Filtering > Filter lists**, enter an HTTPS URL, choose **Blocklist** or **Allowlist**, and select **Add list**. There is no fixed list-count or downloaded-data limit. Each list has its own refresh, enable or disable, and remove controls. A failed refresh keeps the last successful copy and its update time. Saving other settings uses the stored copies.
 
@@ -100,7 +100,7 @@ In Resolver settings, **DNS blocking response** applies across the network to ru
 
 Enable **Disable IPv6 DNS answers** in Resolver settings to return an empty successful answer to every AAAA query, including queries that otherwise match rewrites. IPv6 address hints are also removed from HTTPS and SVCB answers. IPv6 DNS listener addresses are unaffected.
 
-Resolver settings accept one primary upstream and up to seven fallback DNS servers, each entered as an IP address and port such as `1.1.1.1:53`. The resolver tries them in order when a server times out or returns SERVFAIL. This is failover, not load balancing. A failed server may add its timeout to that query's response time.
+In **Resolver settings**, enter plain DNS upstreams as an IP address and port, such as `1.1.1.1:53`. Enter a DNS-over-TLS upstream as `tls://server-name`, optionally with a port; it uses port 853 by default. The server name is looked up when saved, and saving fails if Windows cannot resolve it. The resolver checks the server certificate against that name and Windows' trusted certificates. It reuses secure connections and looks up the name again after a connection failure, at most once every 30 seconds per worker. Primary and fallback upstreams can use different transports. Fallbacks are tried in the order listed when a server times out or returns SERVFAIL. This is failover, not load balancing. Encrypted upstreams protect DNS traffic between this resolver and its upstream; devices still use the existing plain DNS listener.
 
 ## Hosted benchmark
 

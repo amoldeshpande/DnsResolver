@@ -84,87 +84,73 @@ internal sealed class DnsServer : IDisposable
 
     private void ServeUdp(Socket listener, IPAddress any)
     {
-        Socket? upstream = null;
+        using var upstream = new DnsUpstreamSession();
         EndPoint client = new IPEndPoint(any, 0);
         byte[] request = new byte[4096];
         byte[] response = new byte[4096];
-        try
+        while (!stopping)
         {
-            while (!stopping)
+            try
             {
-                try
+                int length = listener.ReceiveFrom(request, SocketFlags.None, ref client);
+                var endpoint = (IPEndPoint)client;
+                int written = resolver.Resolve(request.AsSpan(0, length), response,
+                    upstream, queueMisses, false, log, endpoint.Address);
+                if (written < 0)
                 {
-                    int length = listener.ReceiveFrom(request, SocketFlags.None, ref client);
-                    var endpoint = (IPEndPoint)client;
-                    int written = resolver.Resolve(request.AsSpan(0, length), response,
-                        ref upstream, queueMisses, false, log, endpoint.Address);
-                    if (written < 0)
+                    byte[] copy = ArrayPool<byte>.Shared.Rent(length);
+                    request.AsSpan(0, length).CopyTo(copy);
+                    bool queued = false;
+                    try
                     {
-                        byte[] copy = ArrayPool<byte>.Shared.Rent(length);
-                        request.AsSpan(0, length).CopyTo(copy);
-                        bool queued = false;
-                        try
-                        {
-                            queued = forwards.TryAdd(new Pending(listener, endpoint, copy, length,
-                                Environment.TickCount64 + 500));
-                            if (queued)
-                                continue;
-                        }
-                        finally
-                        {
-                            if (!queued)
-                                ArrayPool<byte>.Shared.Return(copy);
-                        }
-                        written = Resolver.Unavailable(request.AsSpan(0, length), response);
+                        queued = forwards.TryAdd(new Pending(listener, endpoint, copy, length,
+                            Environment.TickCount64 + 500));
+                        if (queued)
+                            continue;
                     }
-                    if (written > 0)
-                        listener.SendTo(response.AsSpan(0, written), SocketFlags.None, client);
+                    finally
+                    {
+                        if (!queued)
+                            ArrayPool<byte>.Shared.Return(copy);
+                    }
+                    written = Resolver.Unavailable(request.AsSpan(0, length), response);
                 }
-                catch (Exception error) when (stopping || error is SocketException)
-                {
-                    if (stopping)
-                        break;
-                }
+                if (written > 0)
+                    listener.SendTo(response.AsSpan(0, written), SocketFlags.None, client);
             }
-        }
-        finally
-        {
-            upstream?.Dispose();
+            catch (Exception error) when (stopping || error is SocketException)
+            {
+                if (stopping)
+                    break;
+            }
         }
     }
 
     private void ForwardUdp()
     {
-        Socket? upstream = null;
+        using var upstream = new DnsUpstreamSession();
         byte[] response = new byte[4096];
-        try
+        foreach (Pending job in forwards.GetConsumingEnumerable())
         {
-            foreach (Pending job in forwards.GetConsumingEnumerable())
+            try
             {
-                try
-                {
-                    if (stopping)
-                        continue;
-                    Span<byte> packet = job.Packet.AsSpan(0, job.Length);
-                    int written = Environment.TickCount64 >= job.Deadline
-                        ? Resolver.Unavailable(packet, response)
-                        : resolver.Resolve(packet, response, ref upstream, false, false, log, job.Client.Address);
-                    if (written > 0)
-                        job.Listener.SendTo(response.AsSpan(0, written), SocketFlags.None, job.Client);
-                }
-                catch (Exception error) when (stopping || error is SocketException)
-                {
+                if (stopping)
                     continue;
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(job.Packet);
-                }
+                Span<byte> packet = job.Packet.AsSpan(0, job.Length);
+                int written = Environment.TickCount64 >= job.Deadline
+                    ? Resolver.Unavailable(packet, response)
+                    : resolver.Resolve(packet, response, upstream, false, false, log, job.Client.Address);
+                if (written > 0)
+                    job.Listener.SendTo(response.AsSpan(0, written), SocketFlags.None, job.Client);
             }
-        }
-        finally
-        {
-            upstream?.Dispose();
+            catch (Exception error) when (stopping || error is SocketException)
+            {
+                continue;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(job.Packet);
+            }
         }
     }
 
@@ -196,9 +182,9 @@ internal sealed class DnsServer : IDisposable
 
     private void ServeTcp()
     {
+        using var upstream = new DnsUpstreamSession();
         byte[] request = new byte[ushort.MaxValue];
         byte[] response = new byte[ushort.MaxValue];
-        Socket? unused = null;
         foreach (Socket connection in connections.GetConsumingEnumerable())
         {
             using (connection)
@@ -214,7 +200,7 @@ internal sealed class DnsServer : IDisposable
                     while (!stopping && (length = DnsTcp.Read(connection, request)) > 0)
                     {
                         int written = resolver.Resolve(request.AsSpan(0, length), response,
-                            ref unused, false, true, log, ((IPEndPoint)connection.RemoteEndPoint!).Address);
+                            upstream, false, true, log, ((IPEndPoint)connection.RemoteEndPoint!).Address);
                         if (written == 0)
                             break;
                         DnsTcp.Write(connection, response.AsSpan(0, written));
