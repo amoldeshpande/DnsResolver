@@ -141,13 +141,18 @@ internal static class Dashboard
         {
             int seconds = state.Resolver.FilteringPauseSeconds;
             FilterLists.Row[] lists = state.Lists;
+            FilterLists.Row[] safeBrowsing = state.SafeBrowsing;
+            int enabledLists = lists.Count(static list => list.Enabled) + safeBrowsing.Count(static list => list.Enabled);
             DateTimeOffset? refreshed = lists.Where(static list => list.Enabled).Max(list => list.Updated);
+            foreach (FilterLists.Row list in safeBrowsing.Where(static list => list.Enabled))
+                if (list.Updated is { } safeUpdated && (refreshed is null || safeUpdated > refreshed.Value))
+                    refreshed = safeUpdated;
             string latest = refreshed is { } time ? Time(time) : "No successful refresh";
             body.Append($"""
                 <div class="overview-status">
                 {DashboardLogView.LowDiskAlert(state.Logs.DiskUsage)}
                 <div class="status section-note"><div><h2>{(seconds > 0 ? $"Filtering paused ({seconds} s remaining)" : "Filtering active")}</h2>
-                <p class="muted">{lists.Count(static list => list.Enabled)} enabled lists &middot; {latest}</p></div>
+                <p class="muted">{enabledLists} enabled subscriptions &middot; {latest}</p></div>
                 <form method="post" action="/dashboard/overview/pause">
                 {Hidden("seconds", seconds > 0 ? "0" : "300")}<button>{(seconds > 0 ? "Resume filtering" : "Pause for 5 minutes")}</button>
                 </form></div></div>
@@ -236,6 +241,41 @@ internal static class Dashboard
     {
         var body = new StringBuilder();
         string disabled = state.ListsBusy ? " disabled" : "";
+        FilterLists.Row[] safeBrowsing = state.SafeBrowsing;
+        body.Append($"""
+            <section class="panel"><div class="section-head"><h2>Safe Browsing</h2><a href="/dashboard/filtering/log">View refresh log</a></div>
+            <p>These blocklists target malicious and phishing domains. Downloaded rules are checked locally.
+            They are separate from the ad and tracker lists. The default subscription is the
+            <a href="{ServiceState.SafeBrowsingUrl}">HaGeZi TIF medium list</a>.</p>
+            <form class="toolbar" method="post" action="/dashboard/filtering/safe-browsing">
+              {Hidden("operation", "add")}{Field("HTTPS Safe Browsing list URL", "url", "", "url", "required")}
+              <button class="primary"{disabled}>Add and enable</button>
+            </form>
+            <div class="scroll section-note"><table><thead><tr><th scope="col">List URL</th><th scope="col">Status</th>
+            <th scope="col">Last successful update</th><th scope="col">Actions</th></tr></thead><tbody>
+            """);
+        if (safeBrowsing.Length == 0)
+            body.Append("""<tr><td colspan="4" class="muted">No Safe Browsing lists configured.</td></tr>""");
+        foreach (FilterLists.Row list in safeBrowsing)
+        {
+            string status = !list.Enabled ? "Disabled" : list.Updated is not null ? "Enabled" :
+                list.Error is null ? "Downloading rules" : "Download failed";
+            string updated = list.Updated is { } time
+                ? Escape(time.ToLocalTime().ToString("yyyy-MM-dd HH:mm")) : "Never";
+            string error = list.Error is null ? "" : $"""
+                <div class="bad">Refresh failed</div>
+                <div class="caption">{(list.Enabled && list.Updated is not null ? "Using the last good copy. " : "")}{Escape(list.Error)}</div>
+                """;
+            body.Append($"""
+                <tr><td class="mono">{Escape(list.Url)}</td><td>{status}{error}</td><td>{updated}</td><td>
+                <form class="actions" method="post" action="/dashboard/filtering/safe-browsing">{Hidden("id", list.Id.ToString())}
+                  <button name="operation" value="refresh"{disabled}>Refresh</button>
+                  <button name="operation" value="{(list.Enabled ? "disable" : "enable")}"{disabled}>{(list.Enabled ? "Disable" : "Enable")}</button>
+                  <details><summary>Remove</summary><button name="operation" value="remove"{disabled}>Confirm remove</button></details>
+                </form></td></tr>
+                """);
+        }
+        body.Append("</tbody></table></div></section>");
         body.Append($"""
             <section class="panel"><div class="section-head"><h2>Filter lists</h2><a href="/dashboard/filtering/log">View refresh log</a></div>
             {Notice(state.ListsBusy ? "Updating filter lists. Reload this page to see the result." : state.ListError, state.ListError is not null)}
@@ -272,6 +312,7 @@ internal static class Dashboard
             </tbody></table></div>
             <form class="toolbar section-note" method="post" action="/dashboard/filtering/schedule">
               {Field("Auto-refresh interval in hours (0 turns it off)", "hours", state.ListRefreshHours.ToString(), "number", """min="0" max="168" required""")}
+              <p class="caption">This interval applies to Safe Browsing and the other filter subscriptions.</p>
               <button>Save interval</button></form></section>
             <section class="panel"><h2>DNS rewrites</h2>
             <details class="section-note"><summary>Add rewrite</summary>{RewriteForm(null)}</details>

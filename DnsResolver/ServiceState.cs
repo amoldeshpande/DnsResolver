@@ -9,8 +9,11 @@ internal sealed class ServiceState : IDisposable
     internal sealed record Edit(string Upstream, string[]? FallbackUpstreams, string CustomRules, ClientRegistration[]? Clients,
         ServicePolicy? GlobalServicePolicy, BlockingResponse.BlockingSettings? Blocking, string[]? SafeSearchProviders);
     internal sealed record Data(Edit Settings, string? Salt, string? Password, LocalRewrites.Entry[]? Rewrites,
-        FilterLists.StoredList[]? Lists, int ListRefreshHours, bool QueryLogging, int LogRetentionDays);
+        FilterLists.StoredList[]? Lists, FilterLists.StoredList[]? SafeBrowsingLists, int ListRefreshHours,
+        bool QueryLogging, int LogRetentionDays);
     internal sealed record Status(string Message, int Rules, int Unsupported);
+
+    internal const string SafeBrowsingUrl = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.medium.txt";
 
     private readonly string path;
     private readonly string setupPath;
@@ -52,14 +55,16 @@ internal sealed class ServiceState : IDisposable
         listErrorPath = Path.Combine(directory, "filter-list-error.log");
         data = File.Exists(path)
             ? JsonSerializer.Deserialize(File.ReadAllText(path), DiskJson.Default.Data) ?? throw new IOException("Invalid state.json.")
-            : new Data(new Edit("1.1.1.1:53", [], "", [], null, BlockingResponse.DefaultSettings, null), null, null, null, [], 0, false, 14);
+            : new Data(new Edit("1.1.1.1:53", [], "", [], null, BlockingResponse.DefaultSettings, null), null, null, null,
+                [], [NewSafeBrowsingList()], 0, false, 14);
+        data = data with { SafeBrowsingLists = data.SafeBrowsingLists ?? [NewSafeBrowsingList()] };
         ClientRegistration[] registrations = data.Settings.Clients ?? [];
         data = data with { Settings = data.Settings with
             { Clients = registrations, Blocking = data.Settings.Blocking ?? BlockingResponse.DefaultSettings,
                 FallbackUpstreams = data.Settings.FallbackUpstreams ?? [] } };
         Logs.QueryEnabled = data.QueryLogging;
         Logs.RetentionDays = data.LogRetentionDays is >= 1 and <= 365 ? data.LogRetentionDays : 14;
-        var filter = Compile(data.Settings.CustomRules, data.Lists ?? [],
+        var filter = Compile(data.Settings.CustomRules, data.Lists ?? [], data.SafeBrowsingLists ?? [],
             new NamedClients(registrations, data.Settings.GlobalServicePolicy, data.Settings.SafeSearchProviders));
         Resolver = new Resolver(filter, ParseUpstreams(data.Settings),
             new BlockingResponse(data.Settings.Blocking!), TimeProvider.System);
@@ -78,6 +83,11 @@ internal sealed class ServiceState : IDisposable
         worker.Start();
         refreshTimer = new Timer(_ => QueueDueListRefresh(), null,
             ListRefreshHours > 0 ? TimeSpan.Zero : Timeout.InfiniteTimeSpan, RefreshPoll);
+        int firstUnfetchedSafeList = Array.FindIndex(data.SafeBrowsingLists ?? [],
+            static entry => entry.Enabled && entry.Updated is null);
+        if (firstUnfetchedSafeList >= 0)
+            ScheduleSafeBrowsingChange(new FilterLists.SafeBrowsingChange("refresh",
+                data.SafeBrowsingLists![firstUnfetchedSafeList].Id, null), ResolverLogs.AuditActor.Scheduler);
     }
 
     public ResolverLogs Logs { get; }
@@ -86,6 +96,7 @@ internal sealed class ServiceState : IDisposable
     public Edit Settings => Volatile.Read(ref data).Settings;
     public LocalRewrites.Entry[] Rewrites => Volatile.Read(ref data).Rewrites ?? [];
     public FilterLists.Row[] Lists => FilterLists.Rows(Volatile.Read(ref data).Lists ?? []);
+    public FilterLists.Row[] SafeBrowsing => FilterLists.Rows(Volatile.Read(ref data).SafeBrowsingLists ?? []);
     public bool ListsBusy => Volatile.Read(ref listsBusy) != 0;
     public string? ListError => Volatile.Read(ref listError);
     public int ListRefreshHours => Volatile.Read(ref data).ListRefreshHours;
@@ -201,12 +212,23 @@ internal sealed class ServiceState : IDisposable
         try
         {
             Data current = Volatile.Read(ref data);
-            if (current.ListRefreshHours is < 1 or > 168 || current.Lists is not { Length: > 0 } entries)
+            if (current.ListRefreshHours is < 1 or > 168)
                 return;
             DateTimeOffset now = DateTimeOffset.UtcNow;
+            FilterLists.StoredList[] entries = current.Lists ?? [];
             int index = Array.FindIndex(entries, entry => FilterLists.IsDue(entry, current.ListRefreshHours, now));
             if (index < 0)
+            {
+                FilterLists.StoredList[] safeLists = current.SafeBrowsingLists ?? [];
+                int safeIndex = Array.FindIndex(safeLists,
+                    entry => FilterLists.IsDue(entry, current.ListRefreshHours, now));
+                if (safeIndex < 0)
+                    return;
+                Guid safeId = safeLists[safeIndex].Id;
+                queued = jobs.TryAdd(() => ApplySafeBrowsingChange("scheduled refresh", safeId, null,
+                    ResolverLogs.AuditActor.Scheduler));
                 return;
+            }
             var snapshot = (FilterLists.StoredList[])entries.Clone();
             queued = jobs.TryAdd(() => ApplyListChange(snapshot, index, "scheduled refresh", ResolverLogs.AuditActor.Scheduler));
         }
@@ -361,7 +383,7 @@ internal sealed class ServiceState : IDisposable
     {
         var (edit, upstreams, clients, blocking) = prepared;
         Volatile.Write(ref status, status with { Message = "Updating" });
-        DomainFilter compiled = Compile(edit.CustomRules, data.Lists ?? [], clients);
+        DomainFilter compiled = Compile(edit.CustomRules, data.Lists ?? [], data.SafeBrowsingLists ?? [], clients);
         lock (gate)
         {
             Logs.Change(actor, "Resolver settings", DescribeChanges(data.Settings, edit), () =>
@@ -407,6 +429,113 @@ internal sealed class ServiceState : IDisposable
         }
     }
 
+    public bool ScheduleSafeBrowsingChange(FilterLists.SafeBrowsingChange change, ResolverLogs.AuditActor actor)
+    {
+        if (change.Action is not ("add" or "enable" or "disable" or "remove" or "refresh"))
+            throw new ArgumentException("Select a valid Safe Browsing action.");
+        FilterLists.StoredList[] current = Volatile.Read(ref data).SafeBrowsingLists ?? [];
+        if (change.Action == "add")
+        {
+            if (!Uri.TryCreate(change.Url?.Trim(), UriKind.Absolute, out Uri? uri) || uri.Scheme != "https" ||
+                uri.UserInfo.Length != 0 || uri.Fragment.Length != 0 || uri.AbsoluteUri.Length > 2048)
+                throw new ArgumentException("Enter an HTTPS list URL without credentials or a fragment.");
+            if (current.Any(entry => entry.Url == uri.AbsoluteUri))
+                throw new ArgumentException("This Safe Browsing list already exists.");
+        }
+        else if (!current.Any(entry => entry.Id == change.Id))
+            throw new ArgumentException("This Safe Browsing list no longer exists.");
+
+        if (Interlocked.CompareExchange(ref listsBusy, 1, 0) != 0)
+            return false;
+        bool queued = false;
+        try
+        {
+            Volatile.Write(ref listError, null);
+            queued = jobs.TryAdd(() => ApplySafeBrowsingChange(change.Action, change.Id, change.Url, actor));
+            return queued;
+        }
+        finally
+        {
+            if (!queued)
+                Volatile.Write(ref listsBusy, 0);
+        }
+    }
+
+    private void ApplySafeBrowsingChange(string action, Guid id, string? url, ResolverLogs.AuditActor actor)
+    {
+        try
+        {
+            FilterLists.StoredList[] entries = (FilterLists.StoredList[])(Volatile.Read(ref data).SafeBrowsingLists ?? []).Clone();
+            int index = Array.FindIndex(entries, entry => entry.Id == id);
+            if (action == "add")
+            {
+                Uri uri = new(url!, UriKind.Absolute);
+                index = entries.Length;
+                entries = [.. entries, new FilterLists.StoredList(Guid.NewGuid(), uri.AbsoluteUri, false, true, null, null, "", null)];
+            }
+            else if (index < 0)
+                throw new ArgumentException("This Safe Browsing list no longer exists.");
+
+            Guid listId = entries[index].Id;
+            string listHost = new Uri(entries[index].Url).Host;
+            if (action == "remove")
+                entries = [.. entries.AsSpan(0, index), .. entries.AsSpan(index + 1)];
+            else if (action is "enable" or "disable")
+                entries[index] = entries[index] with { Enabled = action == "enable" };
+            if (action is "refresh" or "scheduled refresh" or "add" ||
+                action == "enable" && entries[index].Updated is null)
+            {
+                if (action == "scheduled refresh" && !FilterLists.IsDue(entries[index], ListRefreshHours, DateTimeOffset.UtcNow))
+                    return;
+                entries[index] = FilterLists.Refresh(entries[index], client, stop.Token, out Exception? failure)
+                    with { LastAttempt = DateTimeOffset.UtcNow };
+                if (failure is not null && !stop.IsCancellationRequested)
+                    WriteListRefreshFailure(entries[index], failure, "Safe Browsing");
+            }
+
+            Edit edit = Settings;
+            DomainFilter compiled = Compile(edit.CustomRules, data.Lists ?? [], entries,
+                new NamedClients(edit.Clients ?? [], edit.GlobalServicePolicy, edit.SafeSearchProviders));
+            lock (gate)
+            {
+                string detail = $"Safe Browsing list {listId} ({listHost})";
+                if (action is "refresh" or "scheduled refresh" or "add")
+                    detail += entries[index].Error is null ? "; download succeeded" : "; download failed";
+                Logs.Change(actor, "Safe Browsing " + action, detail, () =>
+                {
+                    Save(data with { SafeBrowsingLists = entries });
+                    Resolver.Update(compiled, ParseUpstreams(edit), new BlockingResponse(edit.Blocking!));
+                });
+            }
+            Volatile.Write(ref status, FilterStatus("Applied", compiled));
+        }
+        catch (Exception error) when (error is IOException or ArgumentException or UnauthorizedAccessException)
+        {
+            Logs.Error("Safe Browsing update failed", error.Message);
+            Volatile.Write(ref listError, error.Message);
+        }
+        finally
+        {
+            Volatile.Write(ref listsBusy, 0);
+        }
+    }
+
+    private void WriteListRefreshFailure(FilterLists.StoredList entry, Exception failure, string label)
+    {
+        string host = new Uri(entry.Url).Host;
+        Logs.Error(label + " refresh failed", $"{host}: {failure.GetType().Name}. {failure.InnerException?.Message ?? failure.Message}");
+        string details = $"{DateTimeOffset.Now:O} {label} ({host}){Environment.NewLine}{failure}";
+        try
+        {
+            lock (gate)
+                AtomicWrite(listErrorPath, details);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"Could not write {listErrorPath}: {error.Message}{Environment.NewLine}{details}");
+        }
+    }
+
     private void ApplyListChange(FilterLists.StoredList[] entries, int index, string action, ResolverLogs.AuditActor actor)
     {
         try
@@ -443,8 +572,8 @@ internal sealed class ServiceState : IDisposable
             }
 
             Edit edit = Settings;
-            DomainFilter compiled = Compile(edit.CustomRules, entries, new NamedClients(edit.Clients ?? [],
-                edit.GlobalServicePolicy, edit.SafeSearchProviders));
+            DomainFilter compiled = Compile(edit.CustomRules, entries, data.SafeBrowsingLists ?? [],
+                new NamedClients(edit.Clients ?? [], edit.GlobalServicePolicy, edit.SafeSearchProviders));
             lock (gate)
             {
                 string detail = $"List {listId} ({listHost})";
@@ -484,15 +613,20 @@ internal sealed class ServiceState : IDisposable
         }
     }
 
-    private static DomainFilter Compile(string custom, FilterLists.StoredList[] entries, NamedClients clients)
+    private static DomainFilter Compile(string custom, FilterLists.StoredList[] entries,
+        FilterLists.StoredList[] safeBrowsing, NamedClients clients)
     {
         var allowlist = new DomainFilter(FilterLists.Rules(entries, true), clients);
         return new DomainFilter(FilterLists.Lines(custom).Select(static line => new DomainFilter.Input(line, "Custom rules"))
-            .Concat(FilterLists.Rules(entries, false)), clients)
+            .Concat(FilterLists.Rules(entries, false))
+            .Concat(safeBrowsing.SelectMany(static entry => FilterLists.Rules(entry, "Safe Browsing: " + entry.Url))), clients)
         {
             Allowlist = allowlist.RuleCount == 0 && allowlist.Unsupported == 0 ? null : allowlist
         };
     }
+
+    private static FilterLists.StoredList NewSafeBrowsingList() =>
+        new(Guid.NewGuid(), SafeBrowsingUrl, false, true, null, null, "", null);
 
     private static Status FilterStatus(string message, DomainFilter filter) =>
         new(message, filter.RuleCount + (filter.Allowlist?.RuleCount ?? 0),

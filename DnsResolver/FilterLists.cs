@@ -5,6 +5,7 @@ internal static class FilterLists
     internal sealed record StoredList(Guid Id, string Url, bool Allowlist, bool Enabled, DateTimeOffset? Updated,
         string? Error, string Rules, DateTimeOffset? LastAttempt);
     internal sealed record ListChange(string Action, Guid Id, string? Url, bool Allowlist);
+    internal sealed record SafeBrowsingChange(string Action, Guid Id, string? Url);
     internal sealed record Row(Guid Id, string Url, bool Allowlist, bool Enabled, DateTimeOffset? Updated, string? Error);
     internal sealed record RefreshSchedule(int Hours);
 
@@ -17,7 +18,12 @@ internal static class FilterLists
 
     public static IEnumerable<DomainFilter.Input> Rules(StoredList[] entries, bool allowlist) => entries
         .Where(entry => entry.Enabled && entry.Allowlist == allowlist && entry.Updated is not null)
-        .SelectMany(static entry => Lines(entry.Rules).Select(line => new DomainFilter.Input(line, entry.Url)));
+        .SelectMany(static entry => Rules(entry, entry.Url));
+
+    public static IEnumerable<DomainFilter.Input> Rules(StoredList entry, string source) =>
+        entry.Enabled && entry.Updated is not null
+            ? Lines(entry.Rules).Select(line => new DomainFilter.Input(line, source))
+            : [];
 
     public static IEnumerable<string> Lines(string text)
     {

@@ -74,6 +74,8 @@ The dashboard accepts an upstream IP and port, HTTPS list URLs, and custom rules
 
 In **Filtering > Filter lists**, enter an HTTPS URL, choose **Blocklist** or **Allowlist**, and select **Add list**. There is no fixed list-count or downloaded-data limit. Each list has its own refresh, enable or disable, and remove controls. A failed refresh keeps the last successful copy and its update time. Saving other settings uses the stored copies.
 
+The separate **Safe Browsing** section supports multiple blocklist subscriptions. It starts with the [HaGeZi TIF medium list](https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.medium.txt) enabled and starts its first download when the service starts. Add more HTTPS lists there; each is enabled and downloaded when added. Safe Browsing rules are checked locally during DNS requests. These subscriptions share the filter-list refresh interval, and each can be refreshed, disabled, enabled, or removed separately. Existing installations enable the HaGeZi list the first time this version starts.
+
 On refresh failure, the list row shows the exception messages. Select **View refresh log** to read the full exception from the latest failure. The same log is in `data/filter-list-error.log` beside the resolver executable.
 
 Set the **Auto-refresh interval** to 1 to 168 hours to refresh enabled lists on a schedule. The default, 0, keeps refresh manual. Each list's interval starts from its most recent refresh attempt, including failures. A failed attempt leaves the previous copy and its successful update time intact.

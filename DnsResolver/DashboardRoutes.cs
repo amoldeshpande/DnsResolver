@@ -115,6 +115,12 @@ internal static class DashboardRoutes
                         queued = runtime.State.ScheduleListChange(new FilterLists.ListChange(form["operation"].ToString(), id,
                             form["url"].ToString(), form["kind"] == "allow"), actor);
                         break;
+                    case ("filtering", "safe-browsing"):
+                        Guid.TryParse(form["id"], out Guid safeBrowsingId);
+                        queued = runtime.State.ScheduleSafeBrowsingChange(
+                            new FilterLists.SafeBrowsingChange(form["operation"].ToString(), safeBrowsingId,
+                                form["url"].ToString()), actor);
+                        break;
                     case ("filtering", "rewrite"):
                         string oldHost = form["previous-host"].ToString();
                         var before = oldHost.Length == 0 ? null : new LocalRewrites.Entry(oldHost, form["previous-destination"].ToString());

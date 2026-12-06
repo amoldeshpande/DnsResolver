@@ -15,6 +15,7 @@ internal partial class DiskJson : JsonSerializerContext;
 [JsonSerializable(typeof(LocalRewrites.Change))]
 [JsonSerializable(typeof(LocalRewrites.Entry[]))]
 [JsonSerializable(typeof(FilterLists.ListChange))]
+[JsonSerializable(typeof(FilterLists.SafeBrowsingChange))]
 [JsonSerializable(typeof(FilterLists.RefreshSchedule))]
 [JsonSerializable(typeof(DomainCheck.Request), TypeInfoPropertyName = "DomainCheckRequest")]
 [JsonSerializable(typeof(DomainCheck.Result), TypeInfoPropertyName = "DomainCheckResult")]

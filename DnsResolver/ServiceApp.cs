@@ -9,7 +9,7 @@ internal static class ServiceApp
     internal sealed record SetupStatus(bool NeedsSetup);
     internal sealed record ConfigStatus(ServiceState.Edit Settings, ServiceState.Status Status, string[] SupportedTags,
         string[] SupportedServices, int FilteringPauseSeconds, LocalRewrites.Entry[] Rewrites, FilterLists.Row[] Lists,
-        bool ListsBusy, string? ListError, int ListRefreshHours);
+        FilterLists.Row[] SafeBrowsing, bool ListsBusy, string? ListError, int ListRefreshHours);
     internal sealed record FilteringPause(int Seconds);
     internal sealed record QueryStatus(RecentQueries.Query[] Queries, long Dropped);
     internal const string Cookie = "dns_session";
@@ -116,7 +116,8 @@ internal static class ServiceApp
             app.MapGet("/api/config", (HttpContext context) =>
                 Valid(context, runtime.State) ? Results.Ok(new ConfigStatus(runtime.State.Settings, runtime.State.UpdateStatus, ClientTags.Supported,
                     ServiceCatalog.Supported, runtime.State.Resolver.FilteringPauseSeconds, runtime.State.Rewrites,
-                    runtime.State.Lists, runtime.State.ListsBusy, runtime.State.ListError, runtime.State.ListRefreshHours)) :
+                    runtime.State.Lists, runtime.State.SafeBrowsing,
+                    runtime.State.ListsBusy, runtime.State.ListError, runtime.State.ListRefreshHours)) :
                     Results.Unauthorized());
             app.MapPost("/api/config", (HttpContext context, ServiceState.Edit edit) =>
             {
@@ -173,6 +174,20 @@ internal static class ServiceApp
                 try
                 {
                     return runtime.State.ScheduleListChange(change, ResolverLogs.AuditActor.From(context)) ? Results.Accepted() : Results.Conflict("An update is already queued.");
+                }
+                catch (ArgumentException error)
+                {
+                    return Results.BadRequest(error.Message);
+                }
+            });
+            app.MapPost("/api/safe-browsing", (HttpContext context, FilterLists.SafeBrowsingChange change) =>
+            {
+                if (!Valid(context, runtime.State))
+                    return Results.Unauthorized();
+                try
+                {
+                    return runtime.State.ScheduleSafeBrowsingChange(change, ResolverLogs.AuditActor.From(context))
+                        ? Results.Accepted() : Results.Conflict("An update is already queued.");
                 }
                 catch (ArgumentException error)
                 {
