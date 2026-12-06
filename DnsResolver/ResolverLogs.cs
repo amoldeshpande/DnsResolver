@@ -19,6 +19,7 @@ internal sealed class ResolverLogs : IDisposable
     private readonly RollingLog queries;
     private readonly string root;
     private readonly string directory;
+    public DashboardStatistics Statistics { get; }
     private readonly Channel<RecentQueries.Query> queue = Channel.CreateBounded<RecentQueries.Query>(2048);
     private readonly SemaphoreSlim wake = new(0);
     private readonly ConcurrentDictionary<(string Action, string Detail), long> errors = new();
@@ -54,6 +55,7 @@ internal sealed class ResolverLogs : IDisposable
     {
         this.root = root;
         directory = Path.Combine(root, "logs");
+        Statistics = new DashboardStatistics(root);
         audit = new RollingLog(directory, "audit");
         service = new RollingLog(directory, "service");
         queries = new RollingLog(directory, "queries");
@@ -62,6 +64,7 @@ internal sealed class ResolverLogs : IDisposable
 
     public void RecordQuery(RecentQueries.Query query)
     {
+        Statistics.Record(query);
         if (query.Decision == "Failed")
             Interlocked.Increment(ref upstreamFailures);
         if (!queryEnabled)
@@ -110,9 +113,11 @@ internal sealed class ResolverLogs : IDisposable
         }
     }
 
-    private void Audit(AuditActor actor, string action, string outcome, string detail, Guid id) =>
-        audit.Write(RollingLog.JsonLine(new Event(DateTimeOffset.Now, action, actor.Name, outcome, detail, id, 1),
-            LogJson.Default.Event), true).GetAwaiter().GetResult();
+    private void Audit(AuditActor actor, string action, string outcome, string detail, Guid id)
+    {
+        var entry = new Event(DateTimeOffset.Now, action, actor.Name, outcome, detail, id, 1);
+        audit.Write(RollingLog.TextLine(EventLine(entry)), true).GetAwaiter().GetResult();
+    }
 
     public FileInfo[] Files(string kind) => kind switch
     {
@@ -122,11 +127,17 @@ internal sealed class ResolverLogs : IDisposable
     private async Task Work()
     {
         DateTime nextMaintenance = DateTime.MinValue;
+        DateTime nextStatisticsFlush = DateTime.UtcNow.AddMinutes(1);
         do
         {
             await FlushQueries().ConfigureAwait(false);
             await FlushErrors().ConfigureAwait(false);
             DateTime now = DateTime.UtcNow;
+            if (now >= nextStatisticsFlush)
+            {
+                FlushStatistics(now);
+                nextStatisticsFlush = now.AddMinutes(1);
+            }
             if (maintenanceReady && now >= nextMaintenance)
             {
                 Maintain(now);
@@ -136,6 +147,17 @@ internal sealed class ResolverLogs : IDisposable
                 await wake.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
         }
         while (!stopping || queue.Reader.Count != 0);
+        FlushStatistics(DateTime.UtcNow);
+    }
+
+    private void FlushStatistics(DateTime now)
+    {
+        try { Statistics.Flush(now); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Error("Dashboard statistics write failed", error.Message);
+            Volatile.Write(ref writeError, "Dashboard statistics could not be saved: " + error.Message);
+        }
     }
 
     private async Task FlushQueries()
@@ -144,7 +166,7 @@ internal sealed class ResolverLogs : IDisposable
         int count = 0;
         while (count < 256 && queue.Reader.TryRead(out var query))
         {
-            buffer.Write(RollingLog.JsonLine(query, LogJson.Default.Query));
+            buffer.Write(RollingLog.TextLine(QueryLine(query)));
             count++;
         }
         if (count == 0)
@@ -170,7 +192,7 @@ internal sealed class ResolverLogs : IDisposable
             try
             {
                 var entry = new Event(DateTimeOffset.Now, key.Action, "Resolver", "Error", key.Detail, null, count);
-                await service.Write(RollingLog.JsonLine(entry, LogJson.Default.Event), false).ConfigureAwait(false);
+                await service.Write(RollingLog.TextLine(EventLine(entry)), false).ConfigureAwait(false);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
@@ -192,8 +214,9 @@ internal sealed class ResolverLogs : IDisposable
             long total = drive.TotalSize;
             double? availablePercent = total > 0 ? 100d * drive.AvailableFreeSpace / total : null;
             long existingLogs = ExistingFileSize("filter-list-error.log") + ExistingFileSize("startup-error.txt");
-            long logBytes = Size(directory, null) + existingLogs;
-            long configBytes = Math.Max(0, Size(root, directory) - existingLogs);
+            long statisticsBytes = Size(Path.Combine(root, "statistics"), null);
+            long logBytes = Size(directory, null) + statisticsBytes + existingLogs;
+            long configBytes = Math.Max(0, Size(root, directory) - statisticsBytes - existingLogs);
             long binaries = string.Equals(Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar),
                 root.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase)
                 ? 0 : Size(AppContext.BaseDirectory, root);
@@ -204,6 +227,50 @@ internal sealed class ResolverLogs : IDisposable
             Error("Log maintenance failed", error.Message);
         }
     }
+
+    private static string EventLine(Event entry)
+    {
+        string level = entry.Outcome == "Error" ? "ERROR" : "AUDIT";
+        string line = $"{LogTime(entry.Time)} | {level} | Action: {LogField(entry.Action)} | Who: {LogField(entry.Actor)} | Result: {LogField(entry.Outcome)} | Details: {LogField(entry.Detail.Length == 0 ? "-" : entry.Detail)}";
+        if (entry.ChangeId is { } id)
+            line += $" | Change ID: {id:D}";
+        if (entry.Count > 1)
+            line += $" | Count: {entry.Count}";
+        return line;
+    }
+
+    private static string QueryLine(RecentQueries.Query query)
+    {
+        string client = query.ClientName is { Length: > 0 } name
+            ? $"{LogField(name)} ({LogField(query.Client)})" : LogField(query.Client);
+        string source = query.Upstream ?? (query.Decision == "Cached" ? "Cache" :
+            query.Decision == "Failed" ? "Upstream failure" :
+            query.Decision is "Forwarded" or "Blocked by upstream answer" ? "Upstream" : "Local rules");
+        string detail = query.DashboardCheck ? "Dashboard check" : "-";
+        if (query.Reason is { } reason)
+        {
+            var parts = new List<string> { LogField(reason.Source) };
+            if (reason.Rule is { Length: > 0 })
+                parts.Add("Rule: " + LogField(reason.Rule));
+            if (reason.Answer is { Length: > 0 })
+                parts.Add(LogField(reason.AnswerType ?? "Answer") + ": " + LogField(reason.Answer));
+            detail = string.Join("; ", parts);
+            if (query.DashboardCheck)
+                detail = "Dashboard check; " + detail;
+        }
+        return $"{LogTime(query.Time)} | DNS | Type: {QueryTypeName(query.Type)} | Name: {LogField(query.Domain)} | Client: {client} | Decision: {LogField(query.Decision)} | Source: {LogField(source)} | Details: {detail}";
+    }
+
+    private static string LogTime(DateTimeOffset time) => time.ToLocalTime().ToString(
+        "yyyy-MM-dd HH:mm:ss.fff zzz", System.Globalization.CultureInfo.InvariantCulture);
+
+    private static string LogField(string value) => value.Replace('|', '/').Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ');
+
+    private static string QueryTypeName(ushort type) => type switch
+    {
+        1 => "A", 2 => "NS", 5 => "CNAME", 6 => "SOA", 12 => "PTR", 15 => "MX", 16 => "TXT",
+        28 => "AAAA", 33 => "SRV", 64 => "SVCB", 65 => "HTTPS", _ => $"TYPE{type}"
+    };
 
     private long ExistingFileSize(string name)
     {

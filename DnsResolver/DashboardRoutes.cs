@@ -47,13 +47,17 @@ internal static class DashboardRoutes
             string? editor = context.Request.Query.TryGetValue("edit", out var edit) ? edit.ToString() : null;
             var logFilter = page == "logs" ? new Dashboard.LogFilter(context.Request.Query["kind"].ToString(),
                 context.Request.Query["date"].ToString()) : null;
-            return Html(Dashboard.Page(page, runtime.State, recent, notice, false, null, null, editor, logFilter), 200);
+            var queryFilter = page == "queries" ? Dashboard.ReadQueryFilter(context.Request.Query) : null;
+            return Html(Dashboard.Page(page, runtime.State, recent, notice, false, null, null, editor, logFilter,
+                queryFilter), 200);
         });
         app.MapGet("/dashboard/{page}/activity", (HttpContext context, string page) =>
         {
             if (!ServiceApp.Valid(context, runtime.State))
                 return Results.Unauthorized();
-            return page is "overview" or "queries" ? Html(Dashboard.ActivityContent(page, runtime.State, recent), 200) : Results.NotFound();
+            Dashboard.QueryFilter? queryFilter = page == "queries" ? Dashboard.ReadQueryFilter(context.Request.Query) : null;
+            return page is "overview" or "queries"
+                ? Html(Dashboard.ActivityContent(page, runtime.State, recent, queryFilter), 200) : Results.NotFound();
         });
         app.MapPost("/dashboard/sign-in", async (HttpContext context) =>
         {
@@ -80,6 +84,8 @@ internal static class DashboardRoutes
                 return Results.Redirect("/");
             IFormCollection form = await context.Request.ReadFormAsync(context.RequestAborted);
             var actor = ResolverLogs.AuditActor.From(context);
+            Dashboard.QueryFilter? queryFilter = page == "queries"
+                ? Dashboard.ReadQueryFilter(context.Request.Query) : null;
             DomainCheck.Request? probe = null;
             try
             {
@@ -91,7 +97,8 @@ internal static class DashboardRoutes
                             throw new ArgumentException("Select a DNS record type.");
                         probe = new DomainCheck.Request(form["domain"].ToString(), form["client"].ToString(), type);
                         var result = DomainCheck.Run(runtime.State.Resolver, probe, context.Connection.RemoteIpAddress ?? IPAddress.Loopback, recent);
-                        return Html(Dashboard.Page(page, runtime.State, recent, null, false, result, probe, null, null), 200);
+                        return Html(Dashboard.Page(page, runtime.State, recent, null, false, result, probe, null, null,
+                            null), 200);
                     case ("logs", "query-logging"):
                         runtime.State.SetQueryLogging(form["enabled"] == "1", actor);
                         return Redirect(page, "saved");
@@ -99,6 +106,14 @@ internal static class DashboardRoutes
                         if (!int.TryParse(form["days"], out int days))
                             throw new ArgumentException("Enter a log retention period from 1 to 365 days.");
                         runtime.State.SetLogRetention(days, actor);
+                        return Redirect(page, "saved");
+                    case ("logs", "statistics-retention"):
+                        if (!int.TryParse(form["days"], out int statisticsDays))
+                            throw new ArgumentException("Enter a valid statistics retention period in days.");
+                        runtime.State.SetStatisticsRetention(statisticsDays, actor);
+                        return Redirect(page, "saved");
+                    case ("settings", "log-exclusions"):
+                        runtime.State.SetLogExclusions(form["domains"].ToString(), actor);
                         return Redirect(page, "saved");
                     case ("overview", "pause"):
                         if (!int.TryParse(form["seconds"], out int seconds) || seconds is < 0 or > 300)
@@ -143,12 +158,12 @@ internal static class DashboardRoutes
                         return Results.NotFound();
                 }
                 return queued ? Redirect(page, action == "list" ? "queued" : "saved") :
-                    Html(Dashboard.Page(page, runtime.State, recent, "An update is already queued. Try again shortly.", true, null, null, null, null), 409);
+                    Html(Dashboard.Page(page, runtime.State, recent, "An update is already queued. Try again shortly.", true, null, null, null, null, queryFilter), 409);
             }
             catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException)
             {
                 string? editor = page == "clients" ? form["previous-name"].ToString() : null;
-                return Html(Dashboard.Page(page, runtime.State, recent, error.Message, true, null, probe, editor, null),
+                return Html(Dashboard.Page(page, runtime.State, recent, error.Message, true, null, probe, editor, null, queryFilter),
                     error is ArgumentException ? 400 : 503);
             }
         });

@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Text;
-using System.Text.Json;
 using static Dashboard;
 
 internal static class DashboardLogView
@@ -43,6 +42,11 @@ internal static class DashboardLogView
             <form class="toolbar" method="post" action="/dashboard/logs/retention">
             <label class="field">Keep logs for (days)<input name="days" type="number" min="1" max="365" value="{logs.RetentionDays}" required></label>
             <button>Save retention</button></form></section>
+            <section class="panel"><h2>Dashboard statistics retention</h2>
+            <p class="caption">Keeps aggregate counts by hour, client, domain, record type, and answer source. Individual DNS queries are not stored in these summaries.</p>
+            <form class="toolbar" method="post" action="/dashboard/logs/statistics-retention">
+            <label class="field">Keep statistics for (days)<input name="days" type="number" min="1" value="{logs.Statistics.RetentionDays}" required></label>
+            <button>Save statistics retention</button></form></section>
             <section class="panel"><h2>Log entries</h2>
             <form class="toolbar" method="get" action="/dashboard/logs">
             <label class="field">Log<select name="kind">
@@ -95,42 +99,45 @@ internal static class DashboardLogView
 
     private static bool IsOnLocalDate(string line, DateOnly date)
     {
-        try
-        {
-            using JsonDocument entry = JsonDocument.Parse(line);
-            return entry.RootElement.ValueKind == JsonValueKind.Object &&
-                entry.RootElement.TryGetProperty("time", out JsonElement timestamp) &&
-                timestamp.ValueKind == JsonValueKind.String &&
-                timestamp.TryGetDateTimeOffset(out DateTimeOffset time) &&
-                DateOnly.FromDateTime(time.LocalDateTime) == date;
-        }
-        catch (JsonException) { return false; }
+        return TryTimestamp(line, out DateTimeOffset time) && DateOnly.FromDateTime(time.LocalDateTime) == date;
     }
 
     private static bool AppendRow(StringBuilder body, string kind, string line)
     {
-        try
+        if (!TryTimestamp(line, out DateTimeOffset time))
+            return false;
+        string[] fields = line.Split(" | ", StringSplitOptions.None);
+        if (kind == "queries")
         {
-            if (kind == "queries")
-            {
-                if (JsonSerializer.Deserialize(line, LogJson.Default.Query) is not { } query)
-                    return false;
-                AppendCells(body, query.Time, query.Domain, query.Client, query.Decision,
-                    (query.DashboardCheck ? "Dashboard check. " : "") + (query.Reason?.Rule ?? query.Reason?.Source ?? ""));
-                return true;
-            }
-
-            if (JsonSerializer.Deserialize(line, LogJson.Default.Event) is not { } entry)
+            if (fields.Length < 8 || fields[1] != "DNS")
                 return false;
-            string detail = entry.Detail;
-            if (entry.Count > 1)
-                detail += $" ({entry.Count} occurrences)";
-            if (entry.ChangeId is { } id)
-                detail += $" [Change {id}]";
-            AppendCells(body, entry.Time, entry.Action, entry.Actor, entry.Outcome, detail);
+            string detail = $"Client: {FieldValue(fields[4])}; Source: {FieldValue(fields[6])}; {FieldValue(fields[7])}";
+            AppendCells(body, time, $"DNS query ({FieldValue(fields[2])})", FieldValue(fields[3]),
+                FieldValue(fields[5]), detail);
             return true;
         }
-        catch (JsonException) { return false; }
+
+        if (fields.Length < 6 || fields[1] is not ("AUDIT" or "ERROR"))
+            return false;
+        string eventDetail = FieldValue(fields[5]);
+        foreach (string field in fields.Skip(6))
+            eventDetail += $"; {field}";
+        AppendCells(body, time, FieldValue(fields[2]), FieldValue(fields[3]), FieldValue(fields[4]), eventDetail);
+        return true;
+    }
+
+    private static string FieldValue(string field)
+    {
+        int separator = field.IndexOf(": ", StringComparison.Ordinal);
+        return separator < 0 ? field : field[(separator + 2)..];
+    }
+
+    private static bool TryTimestamp(string line, out DateTimeOffset time)
+    {
+        time = default;
+        int separator = line.IndexOf(" | ", StringComparison.Ordinal);
+        return separator > 0 && DateTimeOffset.TryParseExact(line[..separator], "yyyy-MM-dd HH:mm:ss.fff zzz",
+            CultureInfo.InvariantCulture, DateTimeStyles.None, out time);
     }
 
     private static void AppendCells(StringBuilder body, DateTimeOffset time, string action, string actor, string result, string detail) =>

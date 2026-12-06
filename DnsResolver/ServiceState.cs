@@ -12,7 +12,7 @@ internal sealed class ServiceState : IDisposable
         bool DisableIpv6);
     internal sealed record Data(Edit Settings, string? Salt, string? Password, LocalRewrites.Entry[]? Rewrites,
         FilterLists.StoredList[]? Lists, FilterLists.StoredList[]? SafeBrowsingLists, int ListRefreshHours,
-        bool QueryLogging, int LogRetentionDays);
+        bool QueryLogging, int LogRetentionDays, int StatisticsRetentionDays, string[]? ExcludedLogDomains);
     internal sealed record Status(string Message, int Rules, int Unsupported);
 
     internal const string SafeBrowsingUrl = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.medium.txt";
@@ -30,6 +30,7 @@ internal sealed class ServiceState : IDisposable
     private static readonly TimeSpan RefreshPoll = TimeSpan.FromMinutes(1);
     private readonly HttpClient client;
     private readonly bool ownsClient;
+    private readonly RecentQueries recent;
     private Data data;
     private Status status;
     private int listsBusy;
@@ -37,17 +38,19 @@ internal sealed class ServiceState : IDisposable
     private string? setup;
     private readonly Dictionary<string, DateTimeOffset> sessions = new(StringComparer.Ordinal);
 
-    public ServiceState(string directory, IPAddress[] dnsAddresses, int dnsPort, ResolverLogs logs)
-        : this(directory, dnsAddresses, dnsPort, logs,
+    public ServiceState(string directory, IPAddress[] dnsAddresses, int dnsPort, ResolverLogs logs,
+        RecentQueries recent)
+        : this(directory, dnsAddresses, dnsPort, logs, recent,
             new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
                 { Timeout = TimeSpan.FromSeconds(15) }, true)
     {
     }
 
     internal ServiceState(string directory, IPAddress[] dnsAddresses, int dnsPort, ResolverLogs logs,
-        HttpClient client, bool ownsClient)
+        RecentQueries recent, HttpClient client, bool ownsClient)
     {
         Logs = logs;
+        this.recent = recent;
         this.client = client;
         this.ownsClient = ownsClient;
         this.dnsAddresses = dnsAddresses;
@@ -58,7 +61,8 @@ internal sealed class ServiceState : IDisposable
         data = File.Exists(path)
             ? JsonSerializer.Deserialize(File.ReadAllText(path), DiskJson.Default.Data) ?? throw new IOException("Invalid state.json.")
             : new Data(new Edit("1.1.1.1:53", [], "", [], null, BlockingResponse.DefaultSettings, null, false), null, null, null,
-                [], [NewSafeBrowsingList()], 0, false, 14);
+                [], [NewSafeBrowsingList()], 0, false, 14, 30, []);
+        data = data with { ExcludedLogDomains = data.ExcludedLogDomains ?? [] };
         data = data with { SafeBrowsingLists = data.SafeBrowsingLists ?? [NewSafeBrowsingList()] };
         ClientRegistration[] registrations = data.Settings.Clients ?? [];
         data = data with { Settings = data.Settings with
@@ -66,6 +70,8 @@ internal sealed class ServiceState : IDisposable
                 FallbackUpstreams = data.Settings.FallbackUpstreams ?? [] } };
         Logs.QueryEnabled = data.QueryLogging;
         Logs.RetentionDays = data.LogRetentionDays is >= 1 and <= 365 ? data.LogRetentionDays : 14;
+        Logs.Statistics.RetentionDays = data.StatisticsRetentionDays > 0 ? data.StatisticsRetentionDays : 30;
+        recent.SetExcludedDomains(data.ExcludedLogDomains);
         var filter = Compile(data.Settings.CustomRules, data.Lists ?? [], data.SafeBrowsingLists ?? [],
             new NamedClients(registrations, data.Settings.GlobalServicePolicy, data.Settings.SafeSearchProviders));
         Resolver = new Resolver(filter, ParseUpstreams(data.Settings, [], false),
@@ -102,6 +108,7 @@ internal sealed class ServiceState : IDisposable
     public bool ListsBusy => Volatile.Read(ref listsBusy) != 0;
     public string? ListError => Volatile.Read(ref listError);
     public int ListRefreshHours => Volatile.Read(ref data).ListRefreshHours;
+    public string[] ExcludedLogDomains => Volatile.Read(ref data).ExcludedLogDomains ?? [];
 
     public void SetQueryLogging(bool enabled, ResolverLogs.AuditActor actor)
     {
@@ -125,6 +132,39 @@ internal sealed class ServiceState : IDisposable
             {
                 Save(data with { LogRetentionDays = days });
                 Logs.RetentionDays = days;
+            });
+        }
+    }
+
+    public void SetStatisticsRetention(int days, ResolverLogs.AuditActor actor)
+    {
+        if (days < 1)
+            throw new ArgumentException("Enter a statistics retention period of at least 1 day.");
+        lock (gate)
+        {
+            Logs.Change(actor, "Dashboard statistics retention",
+                $"{Logs.Statistics.RetentionDays} -> {days} days", () =>
+                {
+                    Save(data with { StatisticsRetentionDays = days });
+                    Logs.Statistics.RetentionDays = days;
+                });
+        }
+    }
+
+    public void SetLogExclusions(string text, ResolverLogs.AuditActor actor)
+    {
+        string[] domains = text.Split(['\r', '\n'],
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(static domain => (domain.EndsWith('.') ? domain[..^1] : domain).ToLowerInvariant())
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (domains.Any(static domain => !DomainFilter.IsDomain(domain) || IPAddress.TryParse(domain, out _)))
+            throw new ArgumentException("Enter one valid hostname per line. Wildcards and IP addresses are not supported.");
+        lock (gate)
+        {
+            Logs.Change(actor, "DNS query logging exclusions", $"{domains.Length} hostname(s) configured", () =>
+            {
+                Save(data with { ExcludedLogDomains = domains });
+                recent.SetExcludedDomains(domains);
             });
         }
     }

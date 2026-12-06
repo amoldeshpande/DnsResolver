@@ -11,7 +11,7 @@ internal sealed class ResolverRuntime(string directory, IPAddress[] addresses, S
     public Task StartAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        state = new ServiceState(directory, addresses, settings.DnsPort, logs);
+        state = new ServiceState(directory, addresses, settings.DnsPort, logs, Recent);
         dns = new DnsServer(state.Resolver, addresses, settings.DnsPort, settings.Workers, Recent, true);
         return Task.CompletedTask;
     }

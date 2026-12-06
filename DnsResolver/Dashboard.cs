@@ -7,8 +7,13 @@ internal static class Dashboard
     private static readonly (string Path, string Title)[] Pages =
         [("overview", "Overview"), ("queries", "Query log"), ("filtering", "Filtering"), ("clients", "Clients"), ("logs", "Logs"), ("settings", "Settings")];
     internal sealed record LogFilter(string Kind, string Date);
+    internal sealed record QueryFilter(string Search, string Client, string Type, string Decision, string Source,
+        string From, string To, int Page, int PageSize);
     private static readonly string[] Providers = ["Bing", "DuckDuckGo", "Ecosia", "Google", "Pixabay", "Yandex", "YouTube"];
     private static readonly string[] Days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    private static readonly (string Value, string Label)[] QueryTypes =
+        [("", "All types"), ("1", "A"), ("28", "AAAA"), ("5", "CNAME"), ("12", "PTR"),
+         ("15", "MX"), ("16", "TXT"), ("33", "SRV"), ("64", "SVCB"), ("65", "HTTPS")];
 
     public static bool HasPage(string page) => Pages.Any(item => item.Path == page);
     public static string Escape(string? value) => HtmlEncoder.Default.Encode(value ?? "");
@@ -29,7 +34,8 @@ internal static class Dashboard
     }
 
     public static string Page(string page, ServiceState state, RecentQueries recent, string? notice, bool failed,
-        DomainCheck.Result? check, DomainCheck.Request? request, string? editor, LogFilter? logFilter)
+        DomainCheck.Result? check, DomainCheck.Request? request, string? editor, LogFilter? logFilter,
+        QueryFilter? queryFilter)
     {
         string title = Pages.First(item => item.Path == page).Title;
         var body = new StringBuilder();
@@ -48,7 +54,7 @@ internal static class Dashboard
                 body.Append(Overview(state, recent, check, request));
                 break;
             case "queries":
-                body.Append(Activity(page, state, recent));
+                body.Append(Activity(page, state, recent, queryFilter));
                 break;
             case "filtering":
                 body.Append(Filtering(state));
@@ -58,7 +64,7 @@ internal static class Dashboard
                 body.Append(ConfigStatus(state.UpdateStatus));
                 break;
             case "settings":
-                body.Append(Settings(state.Settings, state.UpdateStatus));
+                body.Append(Settings(state.Settings, state.UpdateStatus, state.ExcludedLogDomains));
                 break;
             case "logs":
                 body.Append(DashboardLogView.Render(state.Logs, logFilter));
@@ -112,7 +118,7 @@ internal static class Dashboard
             </form>
             {(result is null ? "" : CheckResult(result))}
             </section>
-            {Activity("overview", state, recent)}</div>
+            {Activity("overview", state, recent, null)}</div>
             """;
     }
 
@@ -130,11 +136,13 @@ internal static class Dashboard
             """;
     }
 
-    private static string Activity(string page, ServiceState state, RecentQueries recent) =>
-        $"""<div id="activity" data-source="/dashboard/{page}/activity">{ActivityContent(page, state, recent)}</div>""";
+    private static string Activity(string page, ServiceState state, RecentQueries recent, QueryFilter? queryFilter) =>
+        $"""<div id="activity" data-source="/dashboard/{page}/activity{(queryFilter is null ? "" : QueryString(queryFilter))}">{ActivityContent(page, state, recent, queryFilter)}</div>""";
 
-    public static string ActivityContent(string page, ServiceState state, RecentQueries recent)
+    public static string ActivityContent(string page, ServiceState state, RecentQueries recent, QueryFilter? queryFilter)
     {
+        if (page == "queries")
+            queryFilter ??= new QueryFilter("", "", "", "", "", "", "", 1, 25);
         RecentQueries.Query[] entries = recent.Read();
         var body = new StringBuilder();
         if (page == "overview")
@@ -157,76 +165,203 @@ internal static class Dashboard
                 {Hidden("seconds", seconds > 0 ? "0" : "300")}<button>{(seconds > 0 ? "Resume filtering" : "Pause for 5 minutes")}</button>
                 </form></div></div>
                 """);
-            body.Append(Metrics(entries.Where(static query => !query.DashboardCheck).ToArray()));
+            body.Append(Metrics(recent.Statistics.Last24Hours()));
         }
+        RecentQueries.Query[] shown = entries;
+        if (page == "queries" && queryFilter is not null)
+            shown = entries.Where(query => Matches(query, queryFilter)).ToArray();
+        int pageSize = queryFilter?.PageSize ?? 25;
+        int pageNumber = queryFilter?.Page ?? 1;
+        int pageCount = Math.Max(1, (shown.Length + pageSize - 1) / pageSize);
+        pageNumber = Math.Min(pageNumber, pageCount);
+        int first = (pageNumber - 1) * pageSize;
+        body.Append(page == "queries" ? QueryFilters(queryFilter!) : "");
         body.Append("""<section class="panel query-table"><div class="section-head">""");
         body.Append(page == "overview"
             ? """<h2>Recent queries</h2><a href="/dashboard/queries">Open query log &rarr;</a>"""
-            : $"""<h2>Retained queries</h2><span class="caption">{entries.Length} entries &middot; {recent.Dropped} dropped</span>""");
-        body.Append("""
+            : $"""<h2>Recent queries</h2><span class="caption">Times are local &middot; {shown.Length:N0} matches in the recent in-memory window &middot; {recent.Dropped} dropped</span><span class="live-indicator">Live updates every 5 seconds</span>""");
+        body.Append($"""
             </div><div class="scroll"><table><thead><tr>
-            <th scope="col">Time</th><th scope="col">Domain</th><th scope="col">Client</th><th scope="col">Decision</th>
+            <th scope="col">Time</th>{(page == "queries" ? "<th scope=\"col\">Type</th>" : "")}
+            <th scope="col">Domain</th><th scope="col">Client</th><th scope="col">Decision</th>
+            {(page == "queries" ? "<th scope=\"col\">Answer source</th>" : "")}
             </tr></thead><tbody>
             """);
-        foreach (RecentQueries.Query query in entries.Take(page == "overview" ? 8 : 1000))
+        foreach (RecentQueries.Query query in (page == "overview" ? entries.Take(8) : shown.Skip(first).Take(pageSize)))
         {
             string decision = Escape(query.Decision);
             if (query.Reason is not null)
                 decision = $"""<details><summary>{decision}</summary><div class="details-box">{Reason(query.Reason)}</div></details>""";
             string source = query.DashboardCheck ? """ <span class="tag">Dashboard check</span>""" : "";
-            body.Append($"""<tr><td>{Time(query.Time)}</td><td><span class="mono">{Escape(query.Domain)}</span>{source}</td><td>{Escape(Client(query))}</td><td class="details-cell">{decision}</td></tr>""");
+            string type = page == "queries" ? $"<td>{Escape(TypeName(query.Type))}</td>" : "";
+            string answerSource = page == "queries" ? $"<td>{Escape(SourceLabel(query))}</td>" : "";
+            body.Append($"""<tr class="{(IsBlocked(query) ? "blocked-row" : "allowed-row")}"><td>{Time(query.Time)}</td>{type}<td><span class="mono">{Escape(query.Domain)}</span>{source}</td><td>{Escape(Client(query))}</td><td class="details-cell">{decision}</td>{answerSource}</tr>""");
         }
         if (entries.Length == 0)
-            body.Append("""<tr><td colspan="4" class="muted">No queries recorded yet.</td></tr>""");
+            body.Append($"""<tr><td colspan="{(page == "queries" ? 6 : 4)}" class="muted">No queries recorded yet.</td></tr>""");
+        else if (page == "queries" && shown.Length == 0)
+            body.Append("""<tr><td colspan="6" class="muted">No recent queries match these filters.</td></tr>""");
         body.Append("</tbody></table></div></section>");
+        if (page == "queries")
+            body.Append(Pagination(queryFilter!, pageNumber, pageCount, shown.Length, first, pageSize));
         return body.ToString();
     }
 
-    private static string Metrics(RecentQueries.Query[] entries)
+    private static string QueryFilters(QueryFilter filter) => $"""
+        <form class="query-filter-form" method="get" action="/dashboard/queries">
+          <details class="query-filters"{(filter.Search.Length > 0 || filter.Client.Length > 0 || filter.Type.Length > 0 || filter.Decision.Length > 0 || filter.Source.Length > 0 || filter.From.Length > 0 || filter.To.Length > 0 ? " open" : "")}><summary>Advanced filtering</summary><div class="query-filter-grid">
+            {Field("Domain", "search", filter.Search, "search", "placeholder=\"Exact or partial name\"")}
+            {Field("Client IP or name", "client", filter.Client, "search", "placeholder=\"Address or registered name\"")}
+            <label class="field">Record type<select name="type">{Options(QueryTypes, filter.Type)}</select></label>
+            <label class="field">Decision<select name="decision">{Options([("", "All decisions"), ("blocked", "Blocked"), ("allowed", "Allowed"), ("forwarded", "Forwarded"), ("cached", "Cached"), ("rewritten", "Rewritten"), ("failed", "Failed")], filter.Decision)}</select></label>
+            <label class="field">Answer source<select name="source">{Options([("", "Any source"), ("cache", "Cache"), ("upstream", "Upstream"), ("local", "Local rules"), ("failure", "Upstream failure")], filter.Source)}</select></label>
+            {Field("From (local time)", "from", filter.From, "datetime-local", "")}
+            {Field("To (local time)", "to", filter.To, "datetime-local", "")}
+            <label class="field">Rows<select name="size">{Options([("25", "25"), ("50", "50"), ("100", "100")], filter.PageSize.ToString(System.Globalization.CultureInfo.InvariantCulture))}</select></label>
+          </div><div class="query-filter-actions"><button class="primary">Apply filters</button><a href="/dashboard/queries">Clear filters</a></div></details>
+          <input type="hidden" name="page" value="1">
+        </form>
+        """;
+
+    private static string Pagination(QueryFilter filter, int page, int pages, int count, int first, int size)
+    {
+        int start = count == 0 ? 0 : first + 1;
+        int end = Math.Min(count, first + size);
+        return $"""
+            <nav class="pagination" aria-label="Query log pages">
+              <span class="caption">Showing {start:N0}-{end:N0} of {count:N0}</span>
+              {(page > 1 ? $"""<a href="/dashboard/queries{QueryString(filter with { Page = page - 1 })}">Previous</a>""" : """<span class="disabled">Previous</span>""")}
+              <span>Page {page:N0} of {pages:N0}</span>
+              {(page < pages ? $"""<a href="/dashboard/queries{QueryString(filter with { Page = page + 1 })}">Next</a>""" : """<span class="disabled">Next</span>""")}
+            </nav>
+            """;
+    }
+
+    private static string QueryString(QueryFilter filter) =>
+        $"?search={Uri.EscapeDataString(filter.Search)}&client={Uri.EscapeDataString(filter.Client)}&type={Uri.EscapeDataString(filter.Type)}&decision={Uri.EscapeDataString(filter.Decision)}&source={Uri.EscapeDataString(filter.Source)}&from={Uri.EscapeDataString(filter.From)}&to={Uri.EscapeDataString(filter.To)}&size={filter.PageSize}&page={filter.Page}";
+
+    private static bool Matches(RecentQueries.Query query, QueryFilter filter) =>
+        (filter.Search.Length == 0 || query.Domain.Contains(filter.Search, StringComparison.OrdinalIgnoreCase)) &&
+        (filter.Client.Length == 0 || query.Client.Contains(filter.Client, StringComparison.OrdinalIgnoreCase) ||
+            (query.ClientName?.Contains(filter.Client, StringComparison.OrdinalIgnoreCase) ?? false)) &&
+        (filter.Type.Length == 0 || query.Type.ToString(System.Globalization.CultureInfo.InvariantCulture) == filter.Type) &&
+        (filter.Decision switch
+        {
+            "blocked" => IsBlocked(query),
+            "allowed" => query.Decision == "Allowed",
+            "forwarded" => query.Decision == "Forwarded",
+            "cached" => query.Decision == "Cached",
+            "rewritten" => query.Decision == "Rewritten",
+            "failed" => query.Decision == "Failed",
+            _ => true
+        }) &&
+        (filter.Source.Length == 0 || QuerySource(query) == filter.Source) &&
+        MatchesTime(query.Time, filter.From, filter.To);
+
+    private static bool MatchesTime(DateTimeOffset time, string fromText, string toText)
+    {
+        const System.Globalization.DateTimeStyles LocalDateStyles = System.Globalization.DateTimeStyles.AssumeLocal;
+        bool hasFrom = DateTime.TryParseExact(fromText, "yyyy-MM-dd'T'HH:mm", System.Globalization.CultureInfo.InvariantCulture,
+            LocalDateStyles, out DateTime from);
+        bool hasTo = DateTime.TryParseExact(toText, "yyyy-MM-dd'T'HH:mm", System.Globalization.CultureInfo.InvariantCulture,
+            LocalDateStyles, out DateTime to);
+        DateTime localTime = time.ToLocalTime().DateTime;
+        return (!hasFrom || localTime >= from) && (!hasTo || localTime < to.AddMinutes(1));
+    }
+
+    private static string QuerySource(RecentQueries.Query query) => query.Upstream is not null ? "upstream" :
+        query.Decision == "Cached" ? "cache" : query.Decision == "Failed" ? "failure" :
+        query.Decision is "Forwarded" or "Blocked by upstream answer" ? "upstream" : "local";
+
+    private static string SourceLabel(RecentQueries.Query query) => query.Upstream ?? (QuerySource(query) switch
+    {
+        "cache" => "Cache",
+        "upstream" => "Upstream",
+        "failure" => "Upstream failure",
+        _ => "Local rule"
+    });
+
+    private static string TypeName(ushort type) => type switch
+    {
+        1 => "A", 2 => "NS", 5 => "CNAME", 6 => "SOA", 12 => "PTR", 15 => "MX", 16 => "TXT",
+        28 => "AAAA", 33 => "SRV", 64 => "SVCB", 65 => "HTTPS", _ => $"TYPE{type}"
+    };
+
+    private static bool IsBlocked(RecentQueries.Query query) =>
+        query.Decision.StartsWith("Blocked", StringComparison.Ordinal);
+
+    public static QueryFilter ReadQueryFilter(IQueryCollection query)
+    {
+        string search = query["search"].ToString();
+        string client = query["client"].ToString();
+        string type = query["type"].ToString();
+        if (!QueryTypes.Any(option => option.Value == type))
+            type = "";
+        string decision = query["decision"].ToString();
+        if (decision is not ("" or "blocked" or "allowed" or "forwarded" or "cached" or "rewritten" or "failed"))
+            decision = "";
+        string source = query["source"].ToString();
+        if (source is not ("" or "cache" or "upstream" or "local" or "failure"))
+            source = "";
+        string from = ValidLocalDate(query["from"].ToString());
+        string to = ValidLocalDate(query["to"].ToString());
+        int page = int.TryParse(query["page"], out int requestedPage) ? Math.Max(1, requestedPage) : 1;
+        int pageSize = int.TryParse(query["size"], out int requestedSize) && requestedSize is 25 or 50 or 100
+            ? requestedSize : 25;
+        return new QueryFilter(search, client, type, decision, source, from, to, page, pageSize);
+    }
+
+    private static string ValidLocalDate(string value) => DateTime.TryParseExact(value, "yyyy-MM-dd'T'HH:mm",
+        System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out _) ? value : "";
+
+    private static string Metrics(DashboardStatistics.Activity activity)
     {
         var body = new StringBuilder();
-        int blocked = entries.Count(IsBlocked);
-        int clients = entries.Select(static query => query.Client).Distinct(StringComparer.Ordinal).Count();
-        double ratio = entries.Length == 0 ? 0 : (double)blocked / entries.Length;
+        double ratio = activity.Total == 0 ? 0 : (double)activity.Blocked / activity.Total;
         body.Append($"""
-            <dl class="metrics" aria-label="Retained DNS activity">
-            <div class="metric"><dt>Recorded queries</dt><dd>{entries.Length:N0}</dd></div>
-            <div class="metric"><dt>Blocked</dt><dd>{blocked:N0}</dd></div>
+            <dl class="metrics" aria-label="DNS activity in the last 24 hours">
+            <div class="metric"><dt>Queries</dt><dd>{activity.Total:N0}</dd></div>
+            <div class="metric"><dt>Blocked</dt><dd>{activity.Blocked:N0}</dd></div>
             <div class="metric"><dt>Blocked share</dt><dd>{ratio:P1}</dd></div>
-            <div class="metric"><dt>Active clients</dt><dd>{clients:N0}</dd></div></dl>
+            <div class="metric"><dt>Active clients</dt><dd>{activity.Clients.Length:N0}</dd></div></dl>
             <section class="panel activity-chart"><div class="section-head"><h2>DNS activity</h2>
-            <span class="caption">Retained queries in the last hour</span></div><div class="chart" role="group" aria-label="DNS queries in five-minute intervals">
+            <span class="caption">Last 24 hours</span></div><div class="chart chart-24" role="group" aria-label="DNS queries per hour over the last 24 hours">
             """);
-        DateTimeOffset end = DateTimeOffset.UtcNow;
-        DateTimeOffset start = end.AddHours(-1);
-        var total = new int[12];
-        var blocks = new int[12];
-        foreach (RecentQueries.Query query in entries)
+        long max = Math.Max(1, activity.Hours.Max(static item => item.Value));
+        foreach ((string label, long value, long blocked) in activity.Hours)
         {
-            double elapsed = (query.Time - start).TotalMinutes;
-            if (elapsed is < 0 or >= 60)
-                continue;
-            int slot = (int)elapsed / 5;
-            total[slot]++;
-            if (IsBlocked(query))
-                blocks[slot]++;
-        }
-        int max = Math.Max(1, total.Max());
-        for (int index = 0; index < total.Length; index++)
-        {
-            int height = 100 * total[index] / max;
-            int share = total[index] == 0 ? 0 : 100 * blocks[index] / total[index];
-            string label = $"{Time(start.AddMinutes(5 * index))}: {total[index]} queries, {blocks[index]} blocked";
-            body.Append($"""<div class="bar" role="img" aria-label="{label}" title="{label}" style="--value:{height}%;--blocked:{share}%"><b></b></div>""");
+            int height = (int)(100 * value / max);
+            int blockedShare = value == 0 ? 0 : (int)(100 * blocked / value);
+            string description = $"{label}: {value:N0} queries, {blocked:N0} blocked";
+            body.Append($"""<div class="bar" role="img" aria-label="{description}" title="{description}" style="--value:{height}%;--blocked:{blockedShare}%"><b></b></div>""");
         }
         body.Append($"""
-            </div><div class="chart-axis"><span>{Time(start)}</span><span>{Time(end)}</span></div>
-            <div class="legend"><span>Other queries</span><span>Blocked</span></div></section>
+            </div><div class="chart-axis"><span>{Escape(activity.Hours[0].Label)}</span><span>{Escape(activity.Hours[^1].Label)}</span></div>
+            <div class="legend"><span>Answered queries</span><span>Blocked</span></div></section>
+            <div class="stats-grid">
+            {RankedPanel("Most active clients", activity.TopClients, "clients")}
+            {RankedPanel("Most queried domains", activity.TopDomains, "domains")}
+            {RankedPanel("Query types", activity.Types, "types")}
+            {RankedPanel("Answer sources", activity.Sources, "sources")}
+            </div>
             """);
         return body.ToString();
     }
 
-    private static bool IsBlocked(RecentQueries.Query query) => query.Decision.StartsWith("Blocked", StringComparison.Ordinal);
+    private static string RankedPanel(string title, DashboardStatistics.Count[] counts, string kind)
+    {
+        long max = Math.Max(1, counts.Select(static item => item.Value).DefaultIfEmpty().Max());
+        var rows = new StringBuilder();
+        foreach (DashboardStatistics.Count item in counts.Take(kind is "clients" or "domains" ? 10 : int.MaxValue))
+        {
+            int share = (int)(100 * item.Value / max);
+            rows.Append($"""<li><span class="mono">{Escape(item.Name)}</span><strong>{item.Value:N0}</strong><i style="--share:{share}%"></i></li>""");
+        }
+        if (counts.Length == 0)
+            rows.Append("<li class=\"muted\">No queries in this period.</li>");
+        return $"""<section class="panel ranked-panel {kind}"><div class="section-head"><h2>{title}</h2><span class="caption">Last 24 hours</span></div><ol>{rows}</ol></section>""";
+    }
+
     private static string Time(DateTimeOffset value) => value.ToLocalTime().ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
     private static string Client(RecentQueries.Query query) =>
         query.ClientName is { } name ? $"{name} ({query.Client})" : query.Client;
@@ -242,8 +377,14 @@ internal static class Dashboard
         var body = new StringBuilder();
         string disabled = state.ListsBusy ? " disabled" : "";
         FilterLists.Row[] safeBrowsing = state.SafeBrowsing;
+        FilterLists.Row[] lists = state.Lists;
+        LocalRewrites.Entry[] rewrites = state.Rewrites;
         body.Append($"""
-            <section class="panel"><div class="section-head"><h2>Safe Browsing</h2><a href="/dashboard/filtering/log">View refresh log</a></div>
+            <div class="filter-counts"><span><strong>{safeBrowsing.Length:N0}</strong> Safe Browsing lists</span>
+            <span><strong>{lists.Length:N0}</strong> Filter lists</span><span><strong>{rewrites.Length:N0}</strong> DNS rewrites</span></div>
+            <nav class="section-tabs" aria-label="Filtering sections"><a class="active" href="#safe-browsing">Safe Browsing</a>
+            <a href="#filter-lists">Filter lists</a><a href="#rewrites">DNS rewrites</a><a href="#custom-rules">Custom rules</a></nav>
+            <section class="panel filter-section" id="safe-browsing"><div class="section-head"><h2>Safe Browsing</h2><a href="/dashboard/filtering/log">View refresh log</a></div>
             <p>These blocklists target malicious and phishing domains. Downloaded rules are checked locally.
             They are separate from the ad and tracker lists. The default subscription is the
             <a href="{ServiceState.SafeBrowsingUrl}">HaGeZi TIF medium list</a>.</p>
@@ -277,7 +418,7 @@ internal static class Dashboard
         }
         body.Append("</tbody></table></div></section>");
         body.Append($"""
-            <section class="panel"><div class="section-head"><h2>Filter lists</h2><a href="/dashboard/filtering/log">View refresh log</a></div>
+            <section class="panel filter-section" id="filter-lists"><div class="section-head"><h2>Filter lists</h2><a href="/dashboard/filtering/log">View refresh log</a></div>
             {Notice(state.ListsBusy ? "Updating filter lists. Reload this page to see the result." : state.ListError, state.ListError is not null)}
             <form class="toolbar" method="post" action="/dashboard/filtering/list">
               {Hidden("operation", "add")}{Field("HTTPS list URL", "url", "", "url", "required")}
@@ -287,7 +428,6 @@ internal static class Dashboard
             <div class="scroll section-note"><table><thead><tr><th scope="col">List URL</th><th scope="col">Type</th>
             <th scope="col">Status</th><th scope="col">Last successful update</th><th scope="col">Actions</th></tr></thead><tbody>
             """);
-        FilterLists.Row[] lists = state.Lists;
         if (lists.Length == 0)
             body.Append("""<tr><td colspan="5" class="muted">No filter lists configured.</td></tr>""");
         foreach (FilterLists.Row list in lists)
@@ -314,12 +454,11 @@ internal static class Dashboard
               {Field("Auto-refresh interval in hours (0 turns it off)", "hours", state.ListRefreshHours.ToString(), "number", """min="0" max="168" required""")}
               <p class="caption">This interval applies to Safe Browsing and the other filter subscriptions.</p>
               <button>Save interval</button></form></section>
-            <section class="panel"><h2>DNS rewrites</h2>
+            <section class="panel filter-section" id="rewrites"><h2>DNS rewrites</h2>
             <details class="section-note"><summary>Add rewrite</summary>{RewriteForm(null)}</details>
             <div class="scroll section-note"><table><thead><tr><th scope="col">Hostname</th><th scope="col">Destination</th>
             <th scope="col">Actions</th></tr></thead><tbody>
             """);
-        LocalRewrites.Entry[] rewrites = state.Rewrites;
         if (rewrites.Length == 0)
             body.Append("""<tr><td colspan="3" class="muted">No DNS rewrites configured.</td></tr>""");
         foreach (LocalRewrites.Entry rewrite in rewrites)
@@ -329,7 +468,7 @@ internal static class Dashboard
                 """);
         body.Append($"""
             </tbody></table></div></section>
-            <section class="panel"><h2>Custom rules</h2>{ConfigStatus(state.UpdateStatus)}
+            <section class="panel filter-section" id="custom-rules"><h2>Custom rules</h2>{ConfigStatus(state.UpdateStatus)}
             <form method="post" action="/dashboard/filtering/rules">
               <label class="field">Rules<textarea name="rules">{Escape(state.Settings.CustomRules)}</textarea></label>
               <button class="primary">Save custom rules</button>
@@ -398,12 +537,16 @@ internal static class Dashboard
         return output.ToString();
     }
 
-    private static string Settings(ServiceState.Edit edit, ServiceState.Status status)
+    private static string Settings(ServiceState.Edit edit, ServiceState.Status status, string[] excludedDomains)
     {
         var blocking = edit.Blocking ?? BlockingResponse.DefaultSettings;
         return $"""
+            <nav class="section-tabs settings-tabs" aria-label="Settings sections">
+              <a class="active" href="#dns-settings">DNS</a><a href="#network-settings">Network defaults</a>
+              <a href="#filtering-settings">Filtering defaults</a>
+            </nav>
             <form method="post" action="/dashboard/settings/save">
-            <section class="panel"><h2>DNS resolver</h2>
+            <div class="settings-grid"><section class="panel settings-card" id="dns-settings"><h2>DNS resolver</h2>
             {Field("Primary DNS upstream", "upstream", edit.Upstream, "text", "required")}
             <p class="caption">Use an IP and port for plain DNS, such as 1.1.1.1:53, or tls://server-name for DNS-over-TLS. TLS uses port 853 unless you specify another port. The name is resolved when saved; the certificate is checked against it on connection.</p>
             <label class="field">Fallback DNS upstreams, one per line
@@ -415,10 +558,22 @@ internal static class Dashboard
                 {Field("Custom IPv6 address", "ipv6", blocking.Ipv6, "text", "")}</div>
             {Field("Blocked response and rewrite TTL (seconds)", "ttl", blocking.Ttl.ToString(), "number", """min="0" max="4294967295" required""")}
             <label class="field"><span><input type="checkbox" name="disableIpv6" value="true"{(edit.DisableIpv6 ? " checked" : "")}>
-            Disable IPv6 DNS answers</span><small>AAAA queries return no addresses. IPv6 hints are removed from HTTPS and SVCB answers.</small></label></section>
-            <section class="panel"><h2>Network defaults</h2>{ServiceEditor(edit.GlobalServicePolicy)}
+            Disable IPv6 DNS answers</span><small>AAAA queries return no addresses. IPv6 hints are removed from HTTPS and SVCB answers.</small></label>
+            </section>
+            <section class="panel settings-card" id="network-settings"><h2>Network defaults</h2>
+            {ServiceEditor(edit.GlobalServicePolicy)}
+            </section>
+            <section class="panel settings-card" id="filtering-settings"><h2>Filtering defaults</h2>
             <fieldset class="section-note"><legend>Safe Search</legend>{Choices("provider", Providers, edit.SafeSearchProviders ?? [])}</fieldset>
-            {ConfigStatus(status)}<button class="primary">Save network settings</button></section></form>
+            </section>
+            <section class="settings-save panel">{ConfigStatus(status)}<button class="primary">Save network settings</button></section>
+            </div></form>
+            <details class="advanced-settings"><summary>Advanced settings</summary>
+            <section><h2>Never log these hostnames</h2>
+            <p class="caption">One exact hostname per line. Matching requests still resolve normally but are omitted from recent queries, DNS query files, and dashboard statistics. Hostnames already recorded remain in retained history until it expires.</p>
+            <form method="post" action="/dashboard/settings/log-exclusions">
+            <label class="field">Excluded hostnames<textarea name="domains" rows="5">{Escape(string.Join(Environment.NewLine, excludedDomains))}</textarea></label>
+            <button>Save</button></form></section></details>
             """;
     }
 

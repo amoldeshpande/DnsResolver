@@ -23,6 +23,5 @@ internal partial class DiskJson : JsonSerializerContext;
 internal partial class AdminJson : JsonSerializerContext;
 
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
-[JsonSerializable(typeof(ResolverLogs.Event))]
-[JsonSerializable(typeof(RecentQueries.Query))]
-internal partial class LogJson : JsonSerializerContext;
+[JsonSerializable(typeof(DashboardStatistics.Snapshot))]
+internal partial class StatisticsJson : JsonSerializerContext;

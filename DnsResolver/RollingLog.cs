@@ -1,4 +1,4 @@
-using System.Text.Json;
+using System.Text;
 
 internal sealed class RollingLog
 {
@@ -27,7 +27,7 @@ internal sealed class RollingLog
             {
                 activeDay = day;
                 active = Path.Combine(directory,
-                    FormattableString.Invariant($"{category}-{now.UtcDateTime:yyyyMMddTHHmmssfffffff}-{Guid.NewGuid():N}.jsonl"));
+                    FormattableString.Invariant($"{category}-{now:yyyyMMdd-HHmmssfff}-{Guid.NewGuid():N}.log"));
             }
 
             string file = active;
@@ -49,23 +49,21 @@ internal sealed class RollingLog
     }
 
     public FileInfo[] Files() => Directory.Exists(directory)
-        ? new DirectoryInfo(directory).EnumerateFiles(category + "-*.jsonl")
+        ? new DirectoryInfo(directory).EnumerateFiles(category + "-*.log")
             .Where(static file => (file.Attributes & FileAttributes.ReparsePoint) == 0)
-            .OrderByDescending(static file => file.Name, StringComparer.Ordinal).ToArray()
+            .OrderByDescending(static file => file.LastWriteTimeUtc).ToArray()
         : [];
 
     public void Purge(DateTime cutoff)
     {
-        foreach (FileInfo file in Files())
+        if (!Directory.Exists(directory))
+            return;
+        IEnumerable<FileInfo> files = new DirectoryInfo(directory).EnumerateFiles(category + "-*.log")
+            .Concat(new DirectoryInfo(directory).EnumerateFiles(category + "-*.jsonl"));
+        foreach (FileInfo file in files)
             if (file.LastWriteTimeUtc < cutoff)
                 file.Delete();
     }
 
-    public static byte[] JsonLine<T>(T value, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> type)
-    {
-        byte[] json = JsonSerializer.SerializeToUtf8Bytes(value, type);
-        Array.Resize(ref json, json.Length + 1);
-        json[^1] = (byte)'\n';
-        return json;
-    }
+    public static byte[] TextLine(string line) => Encoding.UTF8.GetBytes(line + "\r\n");
 }

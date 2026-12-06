@@ -82,13 +82,14 @@ internal sealed class Resolver
         int length = TryLocal(active, query, response, identity, out int end, out bool cacheable,
             out string? name, out string decision, out RewriteRules.Record? alias,
             out bool skipResponseFilter, out QueryReason? reason, tcp, log is not null);
+        string? selectedUpstream = null;
         if (length < 0 && !localOnly)
         {
             bool responseBlocked = false;
             length = alias is null
                 ? Forward(active, query, response, upstream, tcp, end, cacheable, skipResponseFilter, identity,
-                    log is not null, ref reason, out responseBlocked)
-                : ForwardAlias(active, query, response, upstream, tcp, end, alias);
+                    log is not null, ref reason, out responseBlocked, out selectedUpstream)
+                : ForwardAlias(active, query, response, upstream, tcp, end, alias, out selectedUpstream);
             decision = responseBlocked ? "Blocked by upstream answer" :
                 (response[3] & 15) == 2 ? "Failed" : decision == "Cached" ? "Forwarded" : decision;
         }
@@ -96,7 +97,8 @@ internal sealed class Resolver
             DnsPacket.U16(query[(end - 4)..]) is 64 or 65)
             length = DnsResponseTransform.RemoveIpv6Hints(response, length);
         if (length > 0 && name is not null)
-            log?.Add(name, identity, decision, reason);
+            log?.Add(name, identity, decision, reason, end >= 4 ? DnsPacket.U16(query[(end - 4)..]) : (ushort)0,
+                selectedUpstream);
         return length;
     }
 
@@ -236,13 +238,16 @@ internal sealed class Resolver
 
     private static int Forward(Configuration active, Span<byte> query, Span<byte> response, DnsUpstreamSession upstream,
         bool tcp, int end, bool cacheable, bool skipResponseFilter, ClientIdentity client, bool capture,
-        ref QueryReason? reason, out bool responseBlocked)
+        ref QueryReason? reason, out bool responseBlocked, out string? selectedUpstream)
     {
         responseBlocked = false;
+        selectedUpstream = null;
         int length = 0;
         foreach (DnsUpstream server in active.Upstreams)
         {
             length = Exchange(server, query, response, upstream, tcp, end);
+            if (length > 0)
+                selectedUpstream = server.Setting;
             if (length > 0 && (response[3] & 15) != 2)
                 break;
         }
@@ -265,7 +270,7 @@ internal sealed class Resolver
     }
 
     private static int ForwardAlias(Configuration active, ReadOnlySpan<byte> query, Span<byte> response,
-        DnsUpstreamSession upstream, bool tcp, int end, RewriteRules.Record alias)
+        DnsUpstreamSession upstream, bool tcp, int end, RewriteRules.Record alias, out string? selectedUpstream)
     {
         int targetEnd = 12 + alias.Data.Length + 4;
         Span<byte> target = stackalloc byte[targetEnd];
@@ -277,7 +282,8 @@ internal sealed class Resolver
         try
         {
             Span<byte> upstreamResponse = buffer.AsSpan(0, response.Length);
-            int length = ExchangeUpstreams(active.Upstreams, target, upstreamResponse, upstream, tcp, targetEnd);
+            int length = ExchangeUpstreams(active.Upstreams, target, upstreamResponse, upstream, tcp, targetEnd,
+                out selectedUpstream);
             return length == 0
                 ? Error(query, response, end, 2)
                 : RewriteResponse.Alias(query, response, end, alias, upstreamResponse[..length], targetEnd, active.Blocking.Ttl, tcp);
@@ -289,12 +295,15 @@ internal sealed class Resolver
     }
 
     private static int ExchangeUpstreams(DnsUpstream[] upstreams, Span<byte> query, Span<byte> response,
-        DnsUpstreamSession upstream, bool tcp, int end)
+        DnsUpstreamSession upstream, bool tcp, int end, out string? selectedUpstream)
     {
         int length = 0;
+        selectedUpstream = null;
         foreach (DnsUpstream server in upstreams)
         {
             length = Exchange(server, query, response, upstream, tcp, end);
+            if (length > 0)
+                selectedUpstream = server.Setting;
             if (length > 0 && (response[3] & 15) != 2)
                 break;
         }
