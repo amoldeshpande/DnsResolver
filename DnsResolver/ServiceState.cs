@@ -23,8 +23,8 @@ internal sealed class ServiceState : IDisposable
     private readonly Thread worker;
     private readonly Timer refreshTimer;
     private static readonly TimeSpan RefreshPoll = TimeSpan.FromMinutes(1);
-    private readonly HttpClient client = new(new HttpClientHandler { AllowAutoRedirect = false })
-        { Timeout = TimeSpan.FromSeconds(15) };
+    private readonly HttpClient client;
+    private readonly bool ownsClient;
     private Data data;
     private Status status;
     private int listsBusy;
@@ -33,8 +33,18 @@ internal sealed class ServiceState : IDisposable
     private readonly Dictionary<string, DateTimeOffset> sessions = new(StringComparer.Ordinal);
 
     public ServiceState(string directory, IPAddress[] dnsAddresses, int dnsPort, ResolverLogs logs)
+        : this(directory, dnsAddresses, dnsPort, logs,
+            new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+                { Timeout = TimeSpan.FromSeconds(15) }, true)
+    {
+    }
+
+    internal ServiceState(string directory, IPAddress[] dnsAddresses, int dnsPort, ResolverLogs logs,
+        HttpClient client, bool ownsClient)
     {
         Logs = logs;
+        this.client = client;
+        this.ownsClient = ownsClient;
         this.dnsAddresses = dnsAddresses;
         this.dnsPort = dnsPort;
         path = Path.Combine(directory, "state.json");
@@ -539,6 +549,7 @@ internal sealed class ServiceState : IDisposable
         worker.Join();
         stop.Dispose();
         jobs.Dispose();
-        client.Dispose();
+        if (ownsClient)
+            client.Dispose();
     }
 }

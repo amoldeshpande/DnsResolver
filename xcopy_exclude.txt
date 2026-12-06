@@ -1,5 +1,6 @@
 \Images\
 \reports\
+\test-work\
 \DnsResolver-win-x64\
 .zip
 .nettrace

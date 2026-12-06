@@ -117,15 +117,6 @@ pwsh -NoProfile -File outputs/DnsBaseline/RuleParity.ps1 -Workspace .
 
 The harness compares DNS answers over UDP and TCP, including response codes, answer owners, record types, values, TTLs, and forwarding to the synthetic upstream. It writes results in a new directory under `work`.
 
-Run the list refresh integration checks from the workspace root with an existing `work` directory.
-
-```powershell
-dotnet run --project outputs/DnsIntegrationChecks -c Release -- work
-```
-
-This runs manual refresh, rejected download and restart checks, then verifies automatic refresh across two scheduler polls. It uses local HTTPS and DNS fixtures and writes test data under `work`.
-
-
 ## DNS rewrites
 
 In the dashboard, open **Filtering** and choose **Add rewrite**. Enter a hostname or a wildcard such as `*.home.arpa`, and an IPv4 address, IPv6 address, or alias hostname. A wildcard covers subdomains at any depth. The base name `home.arpa` can have its own entry. For the requested record type, an exact entry wins, followed by the closest matching wildcard. Save, edit, and delete entries directly in the rewrite table.
