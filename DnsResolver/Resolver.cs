@@ -5,7 +5,7 @@ using System.Net.Sockets;
 internal sealed class Resolver
 {
     private sealed record Configuration(DomainFilter Filter, IPEndPoint[] Upstreams, BlockingResponse Blocking,
-        AnswerCache Cache, long Generation, LocalRewrites? LocalRewrites);
+        AnswerCache Cache, long Generation, LocalRewrites? LocalRewrites, bool DisableIpv6);
     private Configuration configuration;
     private readonly TimeProvider clock;
     private long filteringPausedUntil;
@@ -34,20 +34,29 @@ internal sealed class Resolver
     }
 
     internal Resolver(DomainFilter filter, IPEndPoint[] upstreams, BlockingResponse blocking, TimeProvider clock)
+        : this(filter, upstreams, blocking, clock, false)
+    {
+    }
+
+    internal Resolver(DomainFilter filter, IPEndPoint[] upstreams, BlockingResponse blocking, TimeProvider clock,
+        bool disableIpv6)
     {
         this.clock = clock;
-        configuration = new Configuration(filter, upstreams, blocking, new AnswerCache(), 2, null);
+        configuration = new Configuration(filter, upstreams, blocking, new AnswerCache(), 2, null, disableIpv6);
     }
 
     public void Update(DomainFilter rules, IPEndPoint upstream, BlockingResponse blocking)
         => Update(rules, [upstream], blocking);
 
     public void Update(DomainFilter rules, IPEndPoint[] upstreams, BlockingResponse blocking)
+        => Update(rules, upstreams, blocking, Volatile.Read(ref configuration).DisableIpv6);
+
+    public void Update(DomainFilter rules, IPEndPoint[] upstreams, BlockingResponse blocking, bool disableIpv6)
     {
         Configuration previous = Volatile.Read(ref configuration);
         Volatile.Write(ref configuration, new Configuration(rules, upstreams, blocking,
-            previous.Upstreams.SequenceEqual(upstreams) ? previous.Cache : new AnswerCache(), previous.Generation + 2,
-            previous.LocalRewrites));
+            previous.Upstreams.SequenceEqual(upstreams) && previous.DisableIpv6 == disableIpv6
+                ? previous.Cache : new AnswerCache(), previous.Generation + 2, previous.LocalRewrites, disableIpv6));
     }
 
     public void UpdateLocalRewrites(LocalRewrites rewrites) =>
@@ -70,6 +79,9 @@ internal sealed class Resolver
             decision = responseBlocked ? "Blocked by upstream answer" :
                 (response[3] & 15) == 2 ? "Failed" : decision == "Cached" ? "Forwarded" : decision;
         }
+        if (length > 0 && active.DisableIpv6 && end >= 4 &&
+            DnsPacket.U16(query[(end - 4)..]) is 64 or 65)
+            length = DnsResponseTransform.RemoveIpv6Hints(response, length);
         if (length > 0 && name is not null)
             log?.Add(name, identity, decision, reason);
         return length;
@@ -104,6 +116,11 @@ internal sealed class Resolver
             domain = new string(name[..nameLength]);
 
         ushort questionType = DnsPacket.U16(query[(end - 4)..]);
+        if (active.DisableIpv6 && questionType == 28)
+        {
+            decision = "IPv6 disabled";
+            return Error(query, response, end, 0);
+        }
         long pauseUntil = Volatile.Read(ref filteringPausedUntil);
         bool paused = pauseUntil != 0 && pauseUntil > Environment.TickCount64;
         bool internetClass = DnsPacket.U16(query[(end - 2)..]) == 1;
@@ -218,6 +235,9 @@ internal sealed class Resolver
         }
         if (length == 0)
             return Error(query, response, end, 2);
+
+        if (active.DisableIpv6 && DnsPacket.U16(query[(end - 4)..]) is 64 or 65)
+            length = DnsResponseTransform.RemoveIpv6Hints(response, length);
 
         ReadOnlySpan<byte> reply = response[..length];
         if (!skipResponseFilter)

@@ -200,7 +200,8 @@ internal static class DashboardRoutes
         string[] providers = Values(form, "provider");
         return state.ApplyDashboardChange(edit => edit with { Upstream = upstream,
             FallbackUpstreams = fallbackUpstreams, Blocking = blocking,
-            GlobalServicePolicy = services, SafeSearchProviders = providers }, actor);
+            GlobalServicePolicy = services, SafeSearchProviders = providers,
+            DisableIpv6 = form["disableIpv6"] == "true" }, actor);
     }
 
     private static ServicePolicy? ReadServicePolicy(IFormCollection form)

@@ -7,7 +7,8 @@ using System.Text.Json;
 internal sealed class ServiceState : IDisposable
 {
     internal sealed record Edit(string Upstream, string[]? FallbackUpstreams, string CustomRules, ClientRegistration[]? Clients,
-        ServicePolicy? GlobalServicePolicy, BlockingResponse.BlockingSettings? Blocking, string[]? SafeSearchProviders);
+        ServicePolicy? GlobalServicePolicy, BlockingResponse.BlockingSettings? Blocking, string[]? SafeSearchProviders,
+        bool DisableIpv6);
     internal sealed record Data(Edit Settings, string? Salt, string? Password, LocalRewrites.Entry[]? Rewrites,
         FilterLists.StoredList[]? Lists, FilterLists.StoredList[]? SafeBrowsingLists, int ListRefreshHours,
         bool QueryLogging, int LogRetentionDays);
@@ -55,7 +56,7 @@ internal sealed class ServiceState : IDisposable
         listErrorPath = Path.Combine(directory, "filter-list-error.log");
         data = File.Exists(path)
             ? JsonSerializer.Deserialize(File.ReadAllText(path), DiskJson.Default.Data) ?? throw new IOException("Invalid state.json.")
-            : new Data(new Edit("1.1.1.1:53", [], "", [], null, BlockingResponse.DefaultSettings, null), null, null, null,
+            : new Data(new Edit("1.1.1.1:53", [], "", [], null, BlockingResponse.DefaultSettings, null, false), null, null, null,
                 [], [NewSafeBrowsingList()], 0, false, 14);
         data = data with { SafeBrowsingLists = data.SafeBrowsingLists ?? [NewSafeBrowsingList()] };
         ClientRegistration[] registrations = data.Settings.Clients ?? [];
@@ -67,7 +68,7 @@ internal sealed class ServiceState : IDisposable
         var filter = Compile(data.Settings.CustomRules, data.Lists ?? [], data.SafeBrowsingLists ?? [],
             new NamedClients(registrations, data.Settings.GlobalServicePolicy, data.Settings.SafeSearchProviders));
         Resolver = new Resolver(filter, ParseUpstreams(data.Settings),
-            new BlockingResponse(data.Settings.Blocking!), TimeProvider.System);
+            new BlockingResponse(data.Settings.Blocking!), TimeProvider.System, data.Settings.DisableIpv6);
         if (data.Rewrites is { Length: > 0 } rewrites)
             Resolver.UpdateLocalRewrites(new LocalRewrites(rewrites));
         status = FilterStatus("Ready", filter);
@@ -146,6 +147,8 @@ internal sealed class ServiceState : IDisposable
             changes.Add("Fallback DNS servers changed");
         if (before.Blocking != after.Blocking)
             changes.Add($"Blocking {before.Blocking} -> {after.Blocking}");
+        if (before.DisableIpv6 != after.DisableIpv6)
+            changes.Add($"IPv6 DNS answers {(after.DisableIpv6 ? "disabled" : "enabled")}");
         if (before.CustomRules != after.CustomRules)
         {
             var oldRules = FilterLists.Lines(before.CustomRules).ToHashSet(StringComparer.Ordinal);
@@ -389,7 +392,7 @@ internal sealed class ServiceState : IDisposable
             Logs.Change(actor, "Resolver settings", DescribeChanges(data.Settings, edit), () =>
             {
                 Save(data with { Settings = edit });
-                Resolver.Update(compiled, upstreams, blocking);
+                Resolver.Update(compiled, upstreams, blocking, edit.DisableIpv6);
             });
         }
         Volatile.Write(ref status, FilterStatus("Applied", compiled));
@@ -504,7 +507,7 @@ internal sealed class ServiceState : IDisposable
                 Logs.Change(actor, "Safe Browsing " + action, detail, () =>
                 {
                     Save(data with { SafeBrowsingLists = entries });
-                    Resolver.Update(compiled, ParseUpstreams(edit), new BlockingResponse(edit.Blocking!));
+                    Resolver.Update(compiled, ParseUpstreams(edit), new BlockingResponse(edit.Blocking!), edit.DisableIpv6);
                 });
             }
             Volatile.Write(ref status, FilterStatus("Applied", compiled));
@@ -582,7 +585,7 @@ internal sealed class ServiceState : IDisposable
                 Logs.Change(actor, "Filter list " + action, detail, () =>
                 {
                     Save(data with { Lists = entries });
-                    Resolver.Update(compiled, ParseUpstreams(edit), new BlockingResponse(edit.Blocking!));
+                    Resolver.Update(compiled, ParseUpstreams(edit), new BlockingResponse(edit.Blocking!), edit.DisableIpv6);
                 });
             }
             Volatile.Write(ref status, FilterStatus("Applied", compiled));

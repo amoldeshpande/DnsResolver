@@ -411,7 +411,9 @@ internal static class Dashboard
                 ("null_ip", "Zero IP address"), ("custom_ip", "Custom IP address"), ("default", "Use hosts-file addresses")], blocking.Mode)}</select></label>
             <div class="form-grid">{Field("Custom IPv4 address", "ipv4", blocking.Ipv4, "text", "")}
                 {Field("Custom IPv6 address", "ipv6", blocking.Ipv6, "text", "")}</div>
-            {Field("Blocked response and rewrite TTL (seconds)", "ttl", blocking.Ttl.ToString(), "number", """min="0" max="4294967295" required""")}</section>
+            {Field("Blocked response and rewrite TTL (seconds)", "ttl", blocking.Ttl.ToString(), "number", """min="0" max="4294967295" required""")}
+            <label class="field"><span><input type="checkbox" name="disableIpv6" value="true"{(edit.DisableIpv6 ? " checked" : "")}>
+            Disable IPv6 DNS answers</span><small>AAAA queries return no addresses. IPv6 hints are removed from HTTPS and SVCB answers.</small></label></section>
             <section class="panel"><h2>Network defaults</h2>{ServiceEditor(edit.GlobalServicePolicy)}
             <fieldset class="section-note"><legend>Safe Search</legend>{Choices("provider", Providers, edit.SafeSearchProviders ?? [])}</fieldset>
             {ConfigStatus(status)}<button class="primary">Save network settings</button></section></form>

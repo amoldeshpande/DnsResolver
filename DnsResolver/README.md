@@ -98,6 +98,8 @@ In **Overview > Check a domain**, choose a record type and optionally enter a cl
 
 In Resolver settings, **DNS blocking response** applies across the network to rule blocks, blocked services, and blocked upstream answers. NXDOMAIN is the default. REFUSED returns response code 5, and the IP modes return zero or configured addresses for A and AAAA requests. **Use hosts-file addresses** returns matching addresses from hosts-format entries in custom rules or subscriptions, such as `192.0.2.10 printer.example`. Entries match the exact name, and other blocks or missing address families return zero addresses in this mode. HTTPS queries follow the selected response code and receive an empty answer in the IP modes. Other query types receive an empty answer. The TTL applies to generated address and negative authority records. A TTL of zero uses a 3600-second fallback for negative authority records. The same TTL applies to records created by explicit DNS rewrites. When a CNAME rewrite resolves its target upstream, the generated CNAME uses this setting and records from upstream keep their original TTLs.
 
+Enable **Disable IPv6 DNS answers** in Resolver settings to return an empty successful answer to every AAAA query, including queries that otherwise match rewrites. IPv6 address hints are also removed from HTTPS and SVCB answers. IPv6 DNS listener addresses are unaffected.
+
 Resolver settings accept one primary upstream and up to seven fallback DNS servers, each entered as an IP address and port such as `1.1.1.1:53`. The resolver tries them in order when a server times out or returns SERVFAIL. This is failover, not load balancing. A failed server may add its timeout to that query's response time.
 
 ## Hosted benchmark
