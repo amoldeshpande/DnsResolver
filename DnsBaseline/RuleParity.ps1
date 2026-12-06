@@ -70,6 +70,8 @@ $rules = @(
     '||empty.parity.example^$dnsrewrite=NOERROR;;',
     '||empty-short.parity.example^$dnsrewrite=NOERROR',
     '||negative.parity.example^$dnsrewrite=NXDOMAIN',
+    '||servfail.parity.example^$dnsrewrite=SERVFAIL',
+    '||servfail-full.parity.example^$dnsrewrite=SERVFAIL;;',
     '||refused.parity.example^$dnsrewrite=REFUSED;;',
     '||empty-block.parity.example^',
     '||empty-block.parity.example^$dnsrewrite=NOERROR',
@@ -719,6 +721,7 @@ try {
         'no-rewrite.rewrite','pass.no-rewrite.rewrite','exact-rewrite','child.exact-rewrite','alias',
         'alias:28','alias:5','alias-full','alias-full:28','alias-full:5','alias-dot','alias-mixed',
         'self','alias-missing','alias-chain','empty','empty:28','empty-short','negative','negative:28',
+        'servfail','servfail-full',
         'refused','refused:5','empty-block','refused-block','ip-first','code-first','alias-first',
         'code-before-alias','empty-with-ip','ip-with-empty','code-pair','reverse-pair','except-code','except-all-code',
         'block-answer','allow-answer','allowed-target-answer','chain-answer','block-ipv4','block-ipv6:28',
@@ -893,6 +896,9 @@ try {
             AdGuard=$expected;Resolver=(Invoke-DnsQuery 15655 $case.Domain $case.Type $source)}
     }
     $results += foreach ($rewrite in @(
+        @{Domain='rewrite.parity.example';Type=1;Record='192.0.2.44'},
+        @{Domain='rewrite.parity.example';Type=28;Record='2001:db8::44'},
+        @{Domain='alias-full.parity.example';Type=5;Record='full-target.parity.example'},
         @{Domain='rewrite-txt.parity.example';Type=16;Record='68656C6C6F'},
         @{Domain='rewrite-mx.parity.example';Type=15;Record='000A mail.parity.example'},
         @{Domain='_rewrite._tcp.parity.example';Type=33;Record='000A003C1F90 host.parity.example'},
@@ -1186,9 +1192,12 @@ try {
                 @{Domain='rewrite-svcb.parity.example';Type=64},
                 @{Domain='alias-full.parity.example';Type=1},
                 @{Domain='alias-full.parity.example';Type=28},
+                @{Domain='alias-full.parity.example';Type=5},
                 @{Domain='alias-chain.parity.example';Type=1},
                 @{Domain='hint-rewrite.parity.example';Type=65},
                 @{Domain='empty.parity.example';Type=1},
+                @{Domain='servfail.parity.example';Type=1},
+                @{Domain='servfail-full.parity.example';Type=1},
                 @{Domain='refused.parity.example';Type=1}
             )
         }

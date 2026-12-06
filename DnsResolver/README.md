@@ -138,7 +138,7 @@ Enter these rules under Custom filter rules or include them in a filter subscrip
 
 The double bar matches a domain and its subdomains. The single bar matches the exact domain. An exception can cancel all matching rewrites or just the given value. Active rewrites take precedence over ordinary blocks, important blocks, and ordinary allowlist rules. When a matching IP rewrite has no answer for the requested record type, the resolver returns an empty successful answer. CNAME rewrites query the target upstream and rebuild the A, AAAA, and CNAME answer records against the original question. Write the CNAME target without a trailing dot when matching AdGuard Home v1.0.0 behavior.
 
-Response-code rules support NXDOMAIN, REFUSED, and empty NOERROR in either the keyword or the keyword followed by two semicolons form. A nonzero response code overrides address answers. Among matching nonzero codes and CNAME rewrites, the first rule wins. Empty NOERROR contributes no record and can coexist with address answers. Other record types and response codes are outside the supported subset.
+Response-code rules support NXDOMAIN, SERVFAIL, REFUSED, and empty NOERROR in either the keyword or the keyword followed by two semicolons form. A nonzero response code overrides address answers. Among matching nonzero codes and CNAME rewrites, the first rule wins. Empty NOERROR contributes no record and can coexist with address answers. Other record types and response codes are outside the supported subset.
 
 Use `DnsBaseline/Run-RewriteBenchmark.ps1` with the published resolver executable to measure eight concurrent clients hitting IP rewrites, CNAME rewrites, and response-code rewrites. The runner validates replies and checks upstream query counts.
 

@@ -244,6 +244,7 @@ internal sealed class RewriteRules
         {
             "NOERROR" => 0,
             "NXDOMAIN" => 3,
+            "SERVFAIL" => 2,
             "REFUSED" => 5,
             _ => null
         };
