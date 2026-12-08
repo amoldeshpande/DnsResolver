@@ -560,6 +560,37 @@ internal static class Dashboard
         body.Append($"""
             </tbody></table></div></section>
             <section class="panel filter-section" id="custom-rules"><h2>Custom rules</h2>{ConfigStatus(state.UpdateStatus)}
+            <details class="rule-help section-note"><summary>Rule syntax help and examples</summary>
+              <p class="caption">Add one rule per line. Blank lines and lines beginning with ! or # are ignored.</p>
+              <div class="scroll section-note"><table><thead><tr><th scope="col">Rule type</th><th scope="col">Example</th><th scope="col">What it does</th></tr></thead><tbody>
+                <tr><td>Block a domain and its subdomains</td><td><code>||ads.example.com^</code></td><td>Blocks ads.example.com and names below it.</td></tr>
+                <tr><td>Allow a domain and its subdomains</td><td><code>@@||safe.example.com^</code></td><td>Allows the domain even when a filter list blocks it.</td></tr>
+                <tr><td>Wildcard match</td><td><code>||ads*.example.com^</code></td><td>The * matches any sequence of characters.</td></tr>
+                <tr><td>Regular expression</td><td><code>/^ads[0-9]*\.example\.com$/</code></td><td>Matches query names using a regular expression.</td></tr>
+                <tr><td>Hosts-file entry</td><td><code>0.0.0.0 ads.example.com</code></td><td>Maps the listed exact name to the given address; 0.0.0.0 is commonly used to block it.</td></tr>
+                <tr><td>Limit by DNS query type</td><td><code>||example.com^$dnstype=AAAA</code></td><td>Applies only to AAAA queries. Separate multiple types with |, such as A|AAAA.</td></tr>
+                <tr><td>Limit by client address or name</td><td><code>||example.com^$client=192.168.1.25</code></td><td>Applies only to that client. Client names from the Clients page can also be used.</td></tr>
+                <tr><td>Limit by client tag</td><td><code>||example.com^$ctag=device_phone|os_android</code></td><td>Applies to clients with either listed tag. Prefix a tag with ~ to exclude it.</td></tr>
+                <tr><td>Exclude domains from a rule</td><td><code>||example.com^$denyallow=trusted.example.com</code></td><td>Does not apply this rule to the listed domain or its subdomains.</td></tr>
+                <tr><td>Important block or allow</td><td><code>||example.com^$important</code><br><code>@@||safe.example.com^$important</code></td><td>An important block overrides ordinary allow rules. An important allow overrides ordinary block rules.</td></tr>
+                <tr><td>Disable a matching rule</td><td><code>||ads.example.com^$badfilter</code></td><td>Disables the matching rule from a filter list. Copy its pattern and options, then add $badfilter.</td></tr>
+              </tbody></table></div>
+              <h3>DNS rewrite rules</h3>
+              <p class="caption">Use <code>||name.example^$dnsrewrite=VALUE</code>. For typed records, VALUE is <code>NOERROR;TYPE;DATA</code>.</p>
+              <div class="scroll section-note"><table><thead><tr><th scope="col">Record type</th><th scope="col">Example rule</th></tr></thead><tbody>
+                <tr><td>A</td><td><code>||router.home.arpa^$dnsrewrite=192.168.1.1</code></td></tr>
+                <tr><td>AAAA</td><td><code>||router.home.arpa^$dnsrewrite=NOERROR;AAAA;2001:db8::1</code></td></tr>
+                <tr><td>CNAME</td><td><code>||www.example.com^$dnsrewrite=NOERROR;CNAME;site.example.net</code></td></tr>
+                <tr><td>PTR</td><td><code>||1.1.168.192.in-addr.arpa^$dnsrewrite=NOERROR;PTR;router.home.arpa</code></td></tr>
+                <tr><td>MX</td><td><code>||example.com^$dnsrewrite=NOERROR;MX;10 mail.example.com</code></td></tr>
+                <tr><td>TXT</td><td><code>||example.com^$dnsrewrite=NOERROR;TXT;hello</code></td></tr>
+                <tr><td>SRV</td><td><code>||_sip._tcp.example.com^$dnsrewrite=NOERROR;SRV;0 5 5060 sip.example.com</code></td></tr>
+                <tr><td>SVCB</td><td><code>||service.example.com^$dnsrewrite=NOERROR;SVCB;1 target.example.com alpn=h2</code></td></tr>
+                <tr><td>HTTPS</td><td><code>||service.example.com^$dnsrewrite=NOERROR;HTTPS;1 target.example.com alpn=h2</code></td></tr>
+                <tr><td>NXDOMAIN response</td><td><code>||missing.example.com^$dnsrewrite=NXDOMAIN;;</code></td></tr>
+              </tbody></table></div>
+              <p class="caption section-note">Combine rewrite options with commas, for example <code>||router.home.arpa^$dnsrewrite=192.168.1.1,dnstype=A</code> to rewrite only A queries. Unsupported lines are skipped when rules load.</p>
+            </details>
             <form method="post" action="/dashboard/filtering/rules">
               <label class="field">Rules<textarea name="rules">{Escape(state.Settings.CustomRules)}</textarea></label>
               <button class="primary">Save custom rules</button>
