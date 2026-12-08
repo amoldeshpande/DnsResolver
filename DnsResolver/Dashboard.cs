@@ -46,7 +46,9 @@ internal static class Dashboard
             </nav></aside><div class="content">
             <header class="top"><strong>DNS administration</strong>
               <form method="post" action="/dashboard/sign-out"><button>Sign out</button></form>
-            </header><main><h1>{title}</h1>{Notice(notice, failed)}
+            </header><main><div class="page-heading"><h1>{title}</h1>
+            {(page is "overview" or "queries" ? """<div class="refresh-tools"><span id="refresh-status"></span><button type="button" id="refresh-now">Refresh now (auto-refresh in 5 seconds)</button></div>""" : "")}
+            </div>{Notice(notice, failed)}
             """);
         switch (page)
         {
@@ -73,17 +75,106 @@ internal static class Dashboard
         body.Append("</main></div></div>");
         if (page is "overview" or "queries")
             body.Append("""
+                <form id="query-context-menu" class="query-context-menu" method="post" action="/dashboard/queries/allow" role="menu" hidden>
+                  <input type="hidden" name="domain"><button role="menuitem" type="submit">Allow this domain and its subdomains</button>
+                </form>
+                """);
+        if (page is "overview" or "queries")
+            body.Append("""
                 <script>
-                const activity = document.getElementById('activity');
-                setInterval(async () => {
-                  if (document.hidden || activity.contains(document.activeElement) || activity.querySelector('details[open]')) return;
-                  try {
-                    const reply = await fetch(activity.dataset.source);
-                    if (!reply.ok || reply.redirected) return;
-                    const html = await reply.text();
-                    if (!activity.contains(document.activeElement) && !activity.querySelector('details[open]')) activity.innerHTML = html;
-                  } catch { }
-                }, 5000);
+                (() => {
+                  const activity = document.getElementById('activity');
+                  const refreshButton = document.getElementById('refresh-now');
+                  const refreshStatus = document.getElementById('refresh-status');
+                  const contextMenu = document.getElementById('query-context-menu');
+                  const domainInput = contextMenu.querySelector('[name="domain"]');
+                  const allowButton = contextMenu.querySelector('button');
+                  let secondsRemaining = 5;
+                  let refreshing = false;
+                  let contextTarget = null;
+
+                  function paused() {
+                    return document.hidden || activity.contains(document.activeElement) ||
+                      activity.querySelector('details[open]') || !contextMenu.hidden;
+                  }
+
+                  function updateButton() {
+                    refreshButton.textContent = paused()
+                      ? 'Refresh now (auto-refresh paused while editing)'
+                      : `Refresh now (auto-refresh in ${secondsRemaining} seconds)`;
+                  }
+
+                  function showContextMenu(domain, x, y) {
+                    contextTarget = domain;
+                    domainInput.value = domain.dataset.queryDomain;
+                    allowButton.textContent = `Allow ${domain.dataset.queryDomain} and its subdomains`;
+                    contextMenu.hidden = false;
+                    const bounds = contextMenu.getBoundingClientRect();
+                    contextMenu.style.left = `${Math.max(8, Math.min(x, innerWidth - bounds.width - 8))}px`;
+                    contextMenu.style.top = `${Math.max(8, Math.min(y, innerHeight - bounds.height - 8))}px`;
+                    allowButton.focus();
+                  }
+
+                  async function refresh(force) {
+                    if (refreshing || (!force && paused())) return;
+                    refreshing = true;
+                    refreshButton.disabled = true;
+                    refreshButton.textContent = 'Refreshing...';
+                    try {
+                      const reply = await fetch(activity.dataset.source);
+                      if (reply.status === 401) {
+                        location.assign('/');
+                        return;
+                      }
+                      if (!reply.ok || reply.redirected) throw new Error('Refresh failed');
+                      const html = await reply.text();
+                      if (force || !paused()) activity.innerHTML = html;
+                      refreshStatus.textContent = `Updated at ${new Date().toLocaleTimeString()}`;
+                    } catch {
+                      refreshStatus.textContent = 'Refresh failed';
+                    } finally {
+                      secondsRemaining = 5;
+                      refreshing = false;
+                      refreshButton.disabled = false;
+                      updateButton();
+                    }
+                  }
+
+                  refreshButton.addEventListener('click', () => refresh(true));
+                  updateButton();
+                  setInterval(() => {
+                    if (paused()) {
+                      updateButton();
+                      return;
+                    }
+                    secondsRemaining--;
+                    if (secondsRemaining <= 0) {
+                      refresh(false);
+                      return;
+                    }
+                    updateButton();
+                  }, 1000);
+
+                  activity.addEventListener('contextmenu', event => {
+                    const domain = event.target.closest('[data-query-domain]');
+                    if (!domain) return;
+                    event.preventDefault();
+                    showContextMenu(domain, event.clientX, event.clientY);
+                  });
+                  activity.addEventListener('click', event => {
+                    const domain = event.target.closest('[data-query-domain]');
+                    if (domain) showContextMenu(domain, event.clientX, event.clientY);
+                  });
+
+                  document.addEventListener('pointerdown', event => {
+                    if (!contextMenu.contains(event.target)) contextMenu.hidden = true;
+                  });
+                  document.addEventListener('keydown', event => {
+                    if (event.key !== 'Escape' || contextMenu.hidden) return;
+                    contextMenu.hidden = true;
+                    contextTarget?.focus();
+                  });
+                })();
                 </script>
                 """);
         return Document(title, body.ToString());
@@ -179,7 +270,7 @@ internal static class Dashboard
         body.Append("""<section class="panel query-table"><div class="section-head">""");
         body.Append(page == "overview"
             ? """<h2>Recent queries</h2><a href="/dashboard/queries">Open query log &rarr;</a>"""
-            : $"""<h2>Recent queries</h2><span class="caption">Times are local &middot; {shown.Length:N0} matches in the recent in-memory window &middot; {recent.Dropped} dropped</span><span class="live-indicator">Live updates every 5 seconds</span>""");
+            : $"""<h2>Recent queries</h2><span class="caption">Times are local &middot; {shown.Length:N0} matches in the recent in-memory window &middot; {recent.Dropped} dropped. Right-click a domain to allow it and its subdomains.</span>""");
         body.Append($"""
             </div><div class="scroll"><table><thead><tr>
             <th scope="col">Time</th>{(page == "queries" ? "<th scope=\"col\">Type</th>" : "")}
@@ -195,7 +286,7 @@ internal static class Dashboard
             string source = query.DashboardCheck ? """ <span class="tag">Dashboard check</span>""" : "";
             string type = page == "queries" ? $"<td>{Escape(TypeName(query.Type))}</td>" : "";
             string answerSource = page == "queries" ? $"<td>{Escape(SourceLabel(query))}</td>" : "";
-            body.Append($"""<tr class="{(IsBlocked(query) ? "blocked-row" : "allowed-row")}"><td>{Time(query.Time)}</td>{type}<td><span class="mono">{Escape(query.Domain)}</span>{source}</td><td>{Escape(Client(query))}</td><td class="details-cell">{decision}</td>{answerSource}</tr>""");
+            body.Append($"""<tr class="{(IsBlocked(query) ? "blocked-row" : "allowed-row")}"><td>{Time(query.Time)}</td>{type}<td><button type="button" class="query-domain-action mono" data-query-domain="{Escape(query.Domain)}" title="Right-click or select for domain actions">{Escape(query.Domain)}</button>{source}</td><td>{Escape(Client(query))}</td><td class="details-cell">{decision}</td>{answerSource}</tr>""");
         }
         if (entries.Length == 0)
             body.Append($"""<tr><td colspan="{(page == "queries" ? 6 : 4)}" class="muted">No queries recorded yet.</td></tr>""");
@@ -548,7 +639,7 @@ internal static class Dashboard
             <form method="post" action="/dashboard/settings/save">
             <div class="settings-grid"><section class="panel settings-card" id="dns-settings"><h2>DNS resolver</h2>
             {Field("Primary DNS upstream", "upstream", edit.Upstream, "text", "required")}
-            <p class="caption">Use an IP and port for plain DNS, such as 1.1.1.1:53, or tls://server-name for DNS-over-TLS. TLS uses port 853 unless you specify another port. The name is resolved when saved; the certificate is checked against it on connection.</p>
+            <p class="caption">Use an IP address for plain DNS, such as 1.1.1.1. Port 53 is used unless you add :port. For DNS-over-TLS, use tls://server-name; it uses port 853 unless you specify another port. The name is resolved when saved, and the certificate is checked against it on connection.</p>
             <label class="field">Fallback DNS upstreams, one per line
               <textarea name="fallbackUpstreams" rows="3">{Escape(string.Join(Environment.NewLine, edit.FallbackUpstreams ?? []))}</textarea>
               <small>Use the same formats as the primary upstream. Fallbacks are tried in the order listed.</small></label>

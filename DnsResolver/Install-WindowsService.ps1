@@ -22,6 +22,12 @@ if ($directory.TrimEnd('\') -eq $root.TrimEnd('\') -or $root.StartsWith('\\') -o
     throw 'Use a dedicated installation folder on a local drive.'
 }
 $directory = $directory.TrimEnd('\')
+if (Test-Path -LiteralPath $directory) {
+    $installItem = Get-Item -LiteralPath $directory -Force
+    if (!$installItem.PSIsContainer -or ($installItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'The installation path must be a regular local directory, not a file or directory link.'
+    }
+}
 $program = Join-Path $directory 'adguard.exe'
 $data = Join-Path $directory 'data'
 $account = 'NT SERVICE\adguard'
@@ -39,8 +45,13 @@ if (!(Test-Path -LiteralPath (Join-Path $source 'adguard.exe') -PathType Leaf) -
     (Test-Path -LiteralPath (Join-Path $source 'coreclr.dll'))) {
     throw 'Use a clean directory containing the framework-dependent folder publish. The host needs the .NET 10 ASP.NET Core Runtime.'
 }
-if ((Get-Service -Name adguard -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $data)) {
-    throw 'The service or its data directory already exists.'
+$existingService = Get-Service -Name adguard -ErrorAction SilentlyContinue
+$existingData = Test-Path -LiteralPath $data
+if ($existingData) {
+    $dataItem = Get-Item -LiteralPath $data -Force
+    if (!$dataItem.PSIsContainer -or ($dataItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'The data path must be a regular directory inside the installation folder.'
+    }
 }
 if ($source -ne $directory -and
     ((Test-Path -LiteralPath (Join-Path $source 'data')) -or
@@ -94,15 +105,23 @@ function Invoke-Sc([string]$Arguments) {
 
 $admin = [Net.IPEndPoint]::new($LanAddress, $AdminPort).ToString()
 $createArguments = 'create adguard binPath= "\"{0}\" --service" start= auto obj= "{1}"' -f $program, $account
+$configArguments = 'config adguard binPath= "\"{0}\" --service" start= auto obj= "{1}"' -f $program, $account
+if ($existingService -and $existingService.Status -ne 'Stopped') {
+    Stop-Service -InputObject $existingService -Force
+    $existingService.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30))
+}
 if ($source -ne $directory) {
     $null = [IO.Directory]::CreateDirectory($directory)
-    xcopy.exe (Join-Path $source '*') $directory /Y /I /E
+    xcopy.exe (Join-Path $source '*') $directory /D /Y /I /E
     if ($LASTEXITCODE -ne 0) { throw "Copy to $directory failed (xcopy exit code $LASTEXITCODE)." }
 }
-Invoke-Sc $createArguments
+if ($existingService) { Invoke-Sc $configArguments } else { Invoke-Sc $createArguments }
+if ($existingData) {
+    Remove-Item -LiteralPath $data -Recurse -Force
+}
 icacls.exe $directory /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' "${account}:(OI)(CI)RX" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Could not set access on the installation directory.' }
-New-Item -ItemType Directory -Path $data | Out-Null
+$null = [IO.Directory]::CreateDirectory($data)
 icacls.exe $data /grant:r "${account}:(OI)(CI)M" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Could not set access on the service data directory.' }
 $listeners = @{
@@ -115,6 +134,10 @@ $listeners = @{
 
 Invoke-Sc 'failure adguard reset= 86400 actions= restart/5000/restart/15000'
 Invoke-Sc 'failureflag adguard 1'
+$ruleNames = 'adguard DNS UDP', 'adguard DNS TCP', 'adguard Administration HTTP'
+Get-NetFirewallRule -PolicyStore PersistentStore |
+    Where-Object { $_.DisplayName -in $ruleNames } |
+    Remove-NetFirewallRule
 foreach ($rule in @(
     @{Name='adguard DNS UDP'; Protocol='UDP'; Port=$DnsPort},
     @{Name='adguard DNS TCP'; Protocol='TCP'; Port=$DnsPort},

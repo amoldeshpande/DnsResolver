@@ -20,6 +20,8 @@
     <EmbeddedResource Include="ServiceCatalog.tsv" LogicalName="ServiceCatalog.tsv" />
     <None Update="ServiceCatalog.tsv;ServiceCatalog.LICENSE.txt;ServiceCatalog.NOTICE.txt"
           CopyToPublishDirectory="PreserveNewest" TargetPath="licenses/%(Filename)%(Extension)" />
+    <None Update="Install-WindowsService.ps1;Uninstall-WindowsService.ps1"
+          CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
 

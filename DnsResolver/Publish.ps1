@@ -31,7 +31,7 @@ try {
     $directory = [IO.Directory]::CreateDirectory($target).FullName
     $root = [IO.Path]::GetPathRoot($directory)
     if ($directory.Length -gt $root.Length) { $directory = $directory.TrimEnd('\', '/') }
-    xcopy.exe (Join-Path $package '*') $directory /Y /I /E
+    xcopy.exe (Join-Path $package '*') $directory /D /Y /I /E
     if ($LASTEXITCODE -ne 0) { throw "Copy to $directory failed (xcopy exit code $LASTEXITCODE)." }
     Write-Host "Published DNS Filter to $directory"
 }

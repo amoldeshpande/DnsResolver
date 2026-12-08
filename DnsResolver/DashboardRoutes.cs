@@ -42,6 +42,7 @@ internal static class DashboardRoutes
             {
                 "queued" => "Update queued. Reload this page to see the applied result.",
                 "saved" => "Changes saved.",
+                "allow-added" => $"Added an allow rule for {context.Request.Query["domain"]} and its subdomains.",
                 _ => null
             };
             string? editor = context.Request.Query.TryGetValue("edit", out var edit) ? edit.ToString() : null;
@@ -53,7 +54,7 @@ internal static class DashboardRoutes
         });
         app.MapGet("/dashboard/{page}/activity", (HttpContext context, string page) =>
         {
-            if (!ServiceApp.Valid(context, runtime.State))
+            if (!ServiceApp.Valid(context, runtime.State, false))
                 return Results.Unauthorized();
             Dashboard.QueryFilter? queryFilter = page == "queries" ? Dashboard.ReadQueryFilter(context.Request.Query) : null;
             return page is "overview" or "queries"
@@ -72,7 +73,7 @@ internal static class DashboardRoutes
         }).RequireRateLimiting("signin");
         app.MapPost("/dashboard/sign-out", (HttpContext context) =>
         {
-            runtime.State.Authorize(context.Request.Cookies[ServiceApp.Cookie], true);
+            runtime.State.Authorize(context.Request.Cookies[ServiceApp.Cookie], true, false);
             context.Response.Cookies.Delete(ServiceApp.Cookie);
             return Results.Redirect("/");
         });
@@ -87,6 +88,7 @@ internal static class DashboardRoutes
             Dashboard.QueryFilter? queryFilter = page == "queries"
                 ? Dashboard.ReadQueryFilter(context.Request.Query) : null;
             DomainCheck.Request? probe = null;
+            string? allowDomain = null;
             try
             {
                 bool queued;
@@ -148,6 +150,20 @@ internal static class DashboardRoutes
                         string rules = form["rules"].ToString();
                         queued = await runtime.State.ApplyDashboardChange(edit => edit with { CustomRules = rules }, actor);
                         break;
+                    case ("queries", "allow"):
+                        allowDomain = form["domain"].ToString().Trim().TrimEnd('.');
+                        if (!DomainFilter.IsDomain(allowDomain))
+                            throw new ArgumentException("Select a valid DNS domain from a query.");
+                        string allowRule = $"@@||{allowDomain}^";
+                        queued = await runtime.State.ApplyDashboardChange(edit =>
+                        {
+                            if (FilterLists.Lines(edit.CustomRules).Any(line =>
+                                string.Equals(line.Trim(), allowRule, StringComparison.OrdinalIgnoreCase)))
+                                throw new ArgumentException("An allow rule for this domain already exists.");
+                            string updatedRules = edit.CustomRules.TrimEnd();
+                            return edit with { CustomRules = updatedRules.Length == 0 ? allowRule : updatedRules + Environment.NewLine + allowRule };
+                        }, actor);
+                        break;
                     case ("clients", "save"):
                         queued = await SaveClient(runtime.State, form, actor);
                         break;
@@ -157,6 +173,8 @@ internal static class DashboardRoutes
                     default:
                         return Results.NotFound();
                 }
+                if (queued && allowDomain is not null)
+                    return Results.Redirect($"/dashboard/queries?status=allow-added&domain={Uri.EscapeDataString(allowDomain)}");
                 return queued ? Redirect(page, action == "list" ? "queued" : "saved") :
                     Html(Dashboard.Page(page, runtime.State, recent, "An update is already queued. Try again shortly.", true, null, null, null, null, queryFilter), 409);
             }

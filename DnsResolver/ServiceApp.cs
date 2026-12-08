@@ -108,7 +108,7 @@ internal static class ServiceApp
                 SignIn(context, runtime.State, request, false)).RequireRateLimiting("signin");
             app.MapPost("/api/logout", (HttpContext context) =>
             {
-                if (!runtime.State.Authorize(context.Request.Cookies[Cookie], true))
+                if (!runtime.State.Authorize(context.Request.Cookies[Cookie], true, false))
                     return Results.Unauthorized();
                 context.Response.Cookies.Delete(Cookie);
                 return Results.NoContent();
@@ -224,8 +224,17 @@ internal static class ServiceApp
         }
     }
 
-    internal static bool Valid(HttpContext context, ServiceState state) =>
-        state.Authorize(context.Request.Cookies[Cookie], false);
+    internal static bool Valid(HttpContext context, ServiceState state) => Valid(context, state, true);
+
+    internal static bool Valid(HttpContext context, ServiceState state, bool touchSession)
+    {
+        string? session = context.Request.Cookies[Cookie];
+        if (!state.Authorize(session, false, touchSession))
+            return false;
+        if (touchSession)
+            SetSession(context, session!);
+        return true;
+    }
 
     private static IResult SignIn(HttpContext context, ServiceState state, Credentials request, bool initialize)
     {
@@ -243,7 +252,7 @@ internal static class ServiceApp
             HttpOnly = true,
             SameSite = SameSiteMode.Strict,
             Path = "/",
-            MaxAge = TimeSpan.FromHours(8)
+            MaxAge = ServiceState.AdminSessionIdleTimeout
         });
     }
 }

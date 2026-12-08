@@ -16,6 +16,7 @@ internal sealed class ServiceState : IDisposable
     internal sealed record Status(string Message, int Rules, int Unsupported);
 
     internal const string SafeBrowsingUrl = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.medium.txt";
+    internal static readonly TimeSpan AdminSessionIdleTimeout = TimeSpan.FromMinutes(5);
 
     private readonly string path;
     private readonly string setupPath;
@@ -359,12 +360,12 @@ internal sealed class ServiceState : IDisposable
                 if (entry.Value <= now)
                     sessions.Remove(entry.Key);
             byte[] token = RandomNumberGenerator.GetBytes(32);
-            sessions.Add(Convert.ToHexString(SHA256.HashData(token)), now.AddHours(8));
+            sessions.Add(Convert.ToHexString(SHA256.HashData(token)), now.Add(AdminSessionIdleTimeout));
             return Convert.ToHexString(token);
         }
     }
 
-    public bool Authorize(string? token, bool logout)
+    public bool Authorize(string? token, bool logout, bool touchSession)
     {
         if (token is null || token.Length != 64)
             return false;
@@ -376,9 +377,12 @@ internal sealed class ServiceState : IDisposable
         {
             if (!sessions.TryGetValue(key, out DateTimeOffset expires))
                 return false;
-            bool active = expires > DateTimeOffset.UtcNow;
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            bool active = expires > now;
             if (logout || !active)
                 sessions.Remove(key);
+            else if (touchSession)
+                sessions[key] = now.Add(AdminSessionIdleTimeout);
             return active;
         }
     }
@@ -709,9 +713,13 @@ internal sealed class ServiceState : IDisposable
             return new DnsUpstream(value, serverName, port, addresses);
         }
 
-        if (!IPEndPoint.TryParse(value, out IPEndPoint? endpoint) || endpoint.Port == 0 ||
-            endpoint.Address.Equals(IPAddress.Any) || endpoint.Address.Equals(IPAddress.IPv6Any))
-            throw new ArgumentException("Use an IP and port for plain DNS, or tls://server-name for DNS-over-TLS.");
+        IPEndPoint? endpoint;
+        if (IPAddress.TryParse(value, out IPAddress? address))
+            endpoint = new IPEndPoint(address, 53);
+        else if (!IPEndPoint.TryParse(value, out endpoint))
+            throw new ArgumentException("Use an IP address with an optional port for plain DNS, or tls://server-name for DNS-over-TLS.");
+        if (endpoint.Port == 0 || endpoint.Address.Equals(IPAddress.Any) || endpoint.Address.Equals(IPAddress.IPv6Any))
+            throw new ArgumentException("Use a specific upstream IP address and a valid port.");
         ValidateUpstreamAddresses([endpoint]);
         return DnsUpstream.Plain(endpoint);
     }
