@@ -1,4 +1,5 @@
 using System.Net;
+using System.Globalization;
 using System.Text;
 using System.Text.Encodings.Web;
 
@@ -35,7 +36,7 @@ internal static class Dashboard
 
     public static string Page(string page, ServiceState state, RecentQueries recent, string? notice, bool failed,
         DomainCheck.Result? check, DomainCheck.Request? request, string? editor, LogFilter? logFilter,
-        QueryFilter? queryFilter)
+        QueryFilter? queryFilter, HostPerformance.Snapshot? hostMetrics)
     {
         string title = Pages.First(item => item.Path == page).Title;
         var body = new StringBuilder();
@@ -53,10 +54,10 @@ internal static class Dashboard
         switch (page)
         {
             case "overview":
-                body.Append(Overview(state, recent, check, request));
+                body.Append(Overview(state, recent, check, request, hostMetrics));
                 break;
             case "queries":
-                body.Append(Activity(page, state, recent, queryFilter));
+                body.Append(Activity(page, state, recent, queryFilter, hostMetrics));
                 break;
             case "filtering":
                 body.Append(Filtering(state));
@@ -188,7 +189,7 @@ internal static class Dashboard
         """;
 
     private static string Overview(ServiceState state, RecentQueries recent, DomainCheck.Result? result,
-        DomainCheck.Request? request)
+        DomainCheck.Request? request, HostPerformance.Snapshot? hostMetrics)
     {
         var clients = new StringBuilder();
         foreach (ClientRegistration client in state.Settings.Clients ?? [])
@@ -210,7 +211,7 @@ internal static class Dashboard
             </form>
             {(result is null ? "" : CheckResult(result))}
             </section>
-            {Activity("overview", state, recent, null)}</div>
+            {Activity("overview", state, recent, null, hostMetrics)}</div>
             """;
     }
 
@@ -228,10 +229,12 @@ internal static class Dashboard
             """;
     }
 
-    private static string Activity(string page, ServiceState state, RecentQueries recent, QueryFilter? queryFilter) =>
-        $"""<div id="activity" data-source="/dashboard/{page}/activity{(queryFilter is null ? "" : QueryString(queryFilter))}">{ActivityContent(page, state, recent, queryFilter)}</div>""";
+    private static string Activity(string page, ServiceState state, RecentQueries recent, QueryFilter? queryFilter,
+        HostPerformance.Snapshot? hostMetrics) =>
+        $"""<div id="activity" data-source="/dashboard/{page}/activity{(queryFilter is null ? "" : QueryString(queryFilter))}">{ActivityContent(page, state, recent, queryFilter, hostMetrics)}</div>""";
 
-    public static string ActivityContent(string page, ServiceState state, RecentQueries recent, QueryFilter? queryFilter)
+    public static string ActivityContent(string page, ServiceState state, RecentQueries recent, QueryFilter? queryFilter,
+        HostPerformance.Snapshot? hostMetrics)
     {
         if (page == "queries")
             queryFilter ??= new QueryFilter("", "", "", "", "", "", "", 1, 25);
@@ -239,6 +242,7 @@ internal static class Dashboard
         var body = new StringBuilder();
         if (page == "overview")
         {
+            body.Append(HostResources(hostMetrics));
             int seconds = state.Resolver.FilteringPauseSeconds;
             FilterLists.Row[] lists = state.Lists;
             FilterLists.Row[] safeBrowsing = state.SafeBrowsing;
@@ -297,6 +301,38 @@ internal static class Dashboard
         if (page == "queries")
             body.Append(Pagination(queryFilter!, pageNumber, pageCount, shown.Length, first, pageSize));
         return body.ToString();
+    }
+
+    private static string HostResources(HostPerformance.Snapshot? metrics)
+    {
+        string cpu = metrics?.CpuPercent is double cpuPercent
+            ? cpuPercent.ToString("0.0", CultureInfo.InvariantCulture) + "%" : "-";
+        string memory = metrics?.UsedMemoryBytes is ulong used && metrics.TotalMemoryBytes is ulong total && total > 0
+            ? $"{(double)used / total:P0} ({FormatBytes(used)} / {FormatBytes(total)})" : "-";
+        string read = FormatRate(metrics?.DiskReadBytesPerSecond);
+        string write = FormatRate(metrics?.DiskWriteBytesPerSecond);
+        string sampled = metrics is null ? "" : $"<span class=\"host-health-time\">Updated {Time(metrics.SampledAt)}</span>";
+        return $"""
+            <section class="host-health" aria-label="Host resource usage">
+              <strong>Host</strong><span>CPU <b>{cpu}</b></span><span>Memory <b>{memory}</b></span>
+              <span>Disk read <b>{read}</b></span><span>Disk write <b>{write}</b></span>{sampled}
+            </section>
+            """;
+    }
+
+    private static string FormatRate(double? bytesPerSecond) => bytesPerSecond is double rate
+        ? FormatBytes(rate) + "/s" : "-";
+
+    private static string FormatBytes(double bytes)
+    {
+        string[] units = ["B", "KiB", "MiB", "GiB", "TiB"];
+        int unit = 0;
+        while (bytes >= 1024 && unit < units.Length - 1)
+        {
+            bytes /= 1024;
+            unit++;
+        }
+        return $"{bytes.ToString(unit == 0 ? "0" : "0.0", CultureInfo.InvariantCulture)} {units[unit]}";
     }
 
     private static string QueryFilters(QueryFilter filter) => $"""

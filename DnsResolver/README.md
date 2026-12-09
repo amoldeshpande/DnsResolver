@@ -90,8 +90,6 @@ Overview statistics summarize all DNS requests for the last 24 hours, independen
 
 **Logs** shows configuration changes, service errors, and optional DNS query history. **Show entries from this date** uses the Windows host's local date. Leave it blank for the latest entries across all dates. Downloads contain plain-text log files from `data/logs`, with one readable entry per line. Each line starts with a local timestamp and offset, followed by labeled fields such as action, client, decision, source, and details. Files roll at 20 MB and at local midnight. Old files expire after 14 days by default. Change the number of days under **Log retention**. The Logs page shows the installation drive's free space and the size of logs, configuration, and binaries. Overview displays an alert below 25% free.
 
-Under **Settings > Advanced settings > Never log these hostnames**, enter one exact hostname per line. Matching DNS requests still resolve normally but are skipped by recent-query history, optional DNS query files, and dashboard statistics. Records made before a hostname is excluded remain in retained history until normal cleanup removes them.
-
 DNS query disk logging defaults to off. When enabled, a background writer batches up to 256 entries at a time and flushes the queue about every five seconds. It uses overlapped I/O on Windows. If the queue fills or a write fails, the Logs page counts missed entries. A normal shutdown drains the queue.
 
 Configuration changes require an audit write flushed to disk before they apply. Each attempt and its result share a change ID. An attempt without a result means the result could not be recorded. The audit log records the administrator's address and a change summary without credentials.

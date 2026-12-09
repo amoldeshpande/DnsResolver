@@ -59,8 +59,14 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.85rem}
 dd{margin:0 0 .45rem;overflow-wrap:anywhere}dt{font-weight:650}
 @media(max-width:680px){.form-grid{grid-template-columns:1fr}}
 .overview-layout{display:grid;grid-template-columns:minmax(0,1.8fr) minmax(18rem,1fr);gap:1rem;
-  grid-template-areas:"status status" "metrics metrics" "chart check" "breakdown breakdown" "queries queries"}
+  grid-template-areas:"health health" "status status" "metrics metrics" "chart check" "breakdown breakdown" "queries queries"}
 .overview-layout #activity{display:contents}
+.overview-layout .host-health{grid-area:health}
+.host-health{display:flex;align-items:center;flex-wrap:wrap;gap:.35rem 1.1rem;padding:.55rem .85rem;
+  border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--muted);font-size:.86rem}
+.host-health>strong{color:var(--ink)}
+.host-health b{color:var(--ink);font-weight:650;font-variant-numeric:tabular-nums}
+.host-health-time{margin-left:auto;font-size:.78rem}
 .overview-layout .overview-status{grid-area:status}
 .overview-layout .status{margin:0}
 .overview-layout .metrics{grid-area:metrics;margin:0}
@@ -79,7 +85,7 @@ dd{margin:0 0 .45rem;overflow-wrap:anywhere}dt{font-weight:650}
 .ranked-panel li>strong{font-variant-numeric:tabular-nums}
 .ranked-panel li>i{grid-column:1/-1;display:block;height:4px;border-radius:3px;background:linear-gradient(to right,#3b79b8 var(--share),#e6edf1 var(--share))}
 @media(max-width:1000px){.overview-layout{grid-template-columns:minmax(0,1fr);
-  grid-template-areas:"status" "metrics" "check" "chart" "breakdown" "queries"}}
+  grid-template-areas:"health" "status" "metrics" "check" "chart" "breakdown" "queries"}}
 @media(max-width:680px){.stats-grid{grid-template-columns:1fr}.chart-24{gap:1px}}
 :root{--bg:#f3f5f7;--ink:#2c3e50;--muted:#647789;--line:#d9e0e6;--nav:#2c3e50;--accent:#337ab7;--pale:#e8f1f8}
 nav a[aria-current=page]{background:#337ab7}

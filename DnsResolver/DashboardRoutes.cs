@@ -50,7 +50,7 @@ internal static class DashboardRoutes
                 context.Request.Query["date"].ToString()) : null;
             var queryFilter = page == "queries" ? Dashboard.ReadQueryFilter(context.Request.Query) : null;
             return Html(Dashboard.Page(page, runtime.State, recent, notice, false, null, null, editor, logFilter,
-                queryFilter), 200);
+                queryFilter, runtime.HostMetrics), 200);
         });
         app.MapGet("/dashboard/{page}/activity", (HttpContext context, string page) =>
         {
@@ -58,7 +58,7 @@ internal static class DashboardRoutes
                 return Results.Unauthorized();
             Dashboard.QueryFilter? queryFilter = page == "queries" ? Dashboard.ReadQueryFilter(context.Request.Query) : null;
             return page is "overview" or "queries"
-                ? Html(Dashboard.ActivityContent(page, runtime.State, recent, queryFilter), 200) : Results.NotFound();
+                ? Html(Dashboard.ActivityContent(page, runtime.State, recent, queryFilter, runtime.HostMetrics), 200) : Results.NotFound();
         });
         app.MapPost("/dashboard/sign-in", async (HttpContext context) =>
         {
@@ -100,7 +100,7 @@ internal static class DashboardRoutes
                         probe = new DomainCheck.Request(form["domain"].ToString(), form["client"].ToString(), type);
                         var result = DomainCheck.Run(runtime.State.Resolver, probe, context.Connection.RemoteIpAddress ?? IPAddress.Loopback, recent);
                         return Html(Dashboard.Page(page, runtime.State, recent, null, false, result, probe, null, null,
-                            null), 200);
+                            null, runtime.HostMetrics), 200);
                     case ("logs", "query-logging"):
                         runtime.State.SetQueryLogging(form["enabled"] == "1", actor);
                         return Redirect(page, "saved");
@@ -176,12 +176,12 @@ internal static class DashboardRoutes
                 if (queued && allowDomain is not null)
                     return Results.Redirect($"/dashboard/queries?status=allow-added&domain={Uri.EscapeDataString(allowDomain)}");
                 return queued ? Redirect(page, action == "list" ? "queued" : "saved") :
-                    Html(Dashboard.Page(page, runtime.State, recent, "An update is already queued. Try again shortly.", true, null, null, null, null, queryFilter), 409);
+                    Html(Dashboard.Page(page, runtime.State, recent, "An update is already queued. Try again shortly.", true, null, null, null, null, queryFilter, runtime.HostMetrics), 409);
             }
             catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException)
             {
                 string? editor = page == "clients" ? form["previous-name"].ToString() : null;
-                return Html(Dashboard.Page(page, runtime.State, recent, error.Message, true, null, probe, editor, null, queryFilter),
+                return Html(Dashboard.Page(page, runtime.State, recent, error.Message, true, null, probe, editor, null, queryFilter, runtime.HostMetrics),
                     error is ArgumentException ? 400 : 503);
             }
         });
