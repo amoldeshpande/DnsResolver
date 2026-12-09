@@ -47,7 +47,7 @@ internal static class Dashboard
             <header class="top"><strong>DNS administration</strong>
               <form method="post" action="/dashboard/sign-out"><button>Sign out</button></form>
             </header><main><div class="page-heading"><h1>{title}</h1>
-            {(page is "overview" or "queries" ? """<div class="refresh-tools"><span id="refresh-status"></span><button type="button" id="refresh-now">Refresh now (auto-refresh in 5 seconds)</button></div>""" : "")}
+            {(page is "overview" or "queries" ? """<div class="refresh-tools"><span id="refresh-status"></span><button type="button" id="refresh-now">Refresh now (auto-refresh in 1 minute)</button></div>""" : "")}
             </div>{Notice(notice, failed)}
             """);
         switch (page)
@@ -89,7 +89,8 @@ internal static class Dashboard
                   const contextMenu = document.getElementById('query-context-menu');
                   const domainInput = contextMenu.querySelector('[name="domain"]');
                   const allowButton = contextMenu.querySelector('button');
-                  let secondsRemaining = 5;
+                  const refreshIntervalSeconds = 60;
+                  let secondsRemaining = refreshIntervalSeconds;
                   let refreshing = false;
                   let contextTarget = null;
 
@@ -133,7 +134,7 @@ internal static class Dashboard
                     } catch {
                       refreshStatus.textContent = 'Refresh failed';
                     } finally {
-                      secondsRemaining = 5;
+                      secondsRemaining = refreshIntervalSeconds;
                       refreshing = false;
                       refreshButton.disabled = false;
                       updateButton();

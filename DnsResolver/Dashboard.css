@@ -71,7 +71,6 @@ dd{margin:0 0 .45rem;overflow-wrap:anywhere}dt{font-weight:650}
 .domain-check .toolbar .field:first-child{flex-basis:100%}
 .chart-24{grid-template-columns:repeat(24,minmax(0,1fr));gap:clamp(.08rem,.35vw,.3rem);height:10rem}
 .chart-24 .bar{min-width:2px}
-.chart-24 .bar b{display:none}
 .stats-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}
 .ranked-panel{margin:0!important}
 .ranked-panel ol{list-style:none;padding:0;margin:0}
