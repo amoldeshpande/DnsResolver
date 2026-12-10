@@ -256,7 +256,8 @@ internal static class DashboardRoutes
         return state.ApplyDashboardChange(edit => edit with { Upstream = upstream,
             FallbackUpstreams = fallbackUpstreams, Blocking = blocking,
             GlobalServicePolicy = services, SafeSearchProviders = providers,
-            DisableIpv6 = form["disableIpv6"] == "true" }, actor);
+            DisableIpv6 = form["disableIpv6"] == "true",
+            NeverForwardPrivateReverseLookups = form["neverForwardPrivateReverseLookups"] == "true" }, actor);
     }
 
     private static ServicePolicy? ReadServicePolicy(IFormCollection form)

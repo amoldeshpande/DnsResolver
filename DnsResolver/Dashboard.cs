@@ -756,6 +756,8 @@ internal static class Dashboard
             {Field("Blocked response and rewrite TTL (seconds)", "ttl", blocking.Ttl.ToString(), "number", """min="0" max="4294967295" required""")}
             <label class="field"><span><input type="checkbox" name="disableIpv6" value="true"{(edit.DisableIpv6 ? " checked" : "")}>
             Disable IPv6 DNS answers</span><small>AAAA queries return no addresses. IPv6 hints are removed from HTTPS and SVCB answers.</small></label>
+            <label class="field"><span><input type="checkbox" name="neverForwardPrivateReverseLookups" value="true"{(edit.NeverForwardPrivateReverseLookups ? " checked" : "")}>
+            Never forward reverse lookups for private IP ranges</span><small>PTR lookups under private IPv4 ranges and IPv6 unique-local addresses return NXDOMAIN locally.</small></label>
             </section>
             <section class="panel settings-card" id="network-settings"><h2>Network defaults</h2>
             {ServiceEditor(edit.GlobalServicePolicy)}

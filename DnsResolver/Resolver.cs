@@ -5,7 +5,8 @@ using System.Net.Sockets;
 internal sealed class Resolver
 {
     private sealed record Configuration(DomainFilter Filter, DnsUpstream[] Upstreams, BlockingResponse Blocking,
-        AnswerCache Cache, long Generation, LocalRewrites? LocalRewrites, bool DisableIpv6);
+        AnswerCache Cache, long Generation, LocalRewrites? LocalRewrites, bool DisableIpv6,
+        bool NeverForwardPrivateReverseLookups);
     private Configuration configuration;
     private readonly TimeProvider clock;
     private long filteringPausedUntil;
@@ -48,9 +49,16 @@ internal sealed class Resolver
 
     internal Resolver(DomainFilter filter, DnsUpstream[] upstreams, BlockingResponse blocking, TimeProvider clock,
         bool disableIpv6)
+        : this(filter, upstreams, blocking, clock, disableIpv6, false)
+    {
+    }
+
+    internal Resolver(DomainFilter filter, DnsUpstream[] upstreams, BlockingResponse blocking, TimeProvider clock,
+        bool disableIpv6, bool neverForwardPrivateReverseLookups)
     {
         this.clock = clock;
-        configuration = new Configuration(filter, upstreams, blocking, new AnswerCache(), 2, null, disableIpv6);
+        configuration = new Configuration(filter, upstreams, blocking, new AnswerCache(), 2, null, disableIpv6,
+            neverForwardPrivateReverseLookups);
     }
 
     public void Update(DomainFilter rules, IPEndPoint upstream, BlockingResponse blocking)
@@ -64,11 +72,18 @@ internal sealed class Resolver
         => Update(rules, upstreams.Select(DnsUpstream.Plain).ToArray(), blocking, disableIpv6);
 
     public void Update(DomainFilter rules, DnsUpstream[] upstreams, BlockingResponse blocking, bool disableIpv6)
+        => Update(rules, upstreams, blocking, disableIpv6,
+            Volatile.Read(ref configuration).NeverForwardPrivateReverseLookups);
+
+    public void Update(DomainFilter rules, DnsUpstream[] upstreams, BlockingResponse blocking, bool disableIpv6,
+        bool neverForwardPrivateReverseLookups)
     {
         Configuration previous = Volatile.Read(ref configuration);
         Volatile.Write(ref configuration, new Configuration(rules, upstreams, blocking,
-            previous.Upstreams.SequenceEqual(upstreams) && previous.DisableIpv6 == disableIpv6
-                ? previous.Cache : new AnswerCache(), previous.Generation + 2, previous.LocalRewrites, disableIpv6));
+            previous.Upstreams.SequenceEqual(upstreams) && previous.DisableIpv6 == disableIpv6 &&
+                previous.NeverForwardPrivateReverseLookups == neverForwardPrivateReverseLookups
+                ? previous.Cache : new AnswerCache(), previous.Generation + 2, previous.LocalRewrites, disableIpv6,
+            neverForwardPrivateReverseLookups));
     }
 
     public void UpdateLocalRewrites(LocalRewrites rewrites) =>
@@ -135,6 +150,12 @@ internal sealed class Resolver
         {
             decision = "IPv6 disabled";
             return Error(query, response, end, 0);
+        }
+        if (active.NeverForwardPrivateReverseLookups && questionType == 12 &&
+            DnsPacket.U16(query[(end - 2)..]) == 1 && PrivateReverseLookup.IsPrivate(name[..nameLength]))
+        {
+            decision = "Private reverse lookup";
+            return Error(query, response, end, 3);
         }
         long pauseUntil = Volatile.Read(ref filteringPausedUntil);
         bool paused = pauseUntil != 0 && pauseUntil > Environment.TickCount64;

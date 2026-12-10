@@ -102,7 +102,7 @@ internal static class ResponseFilter
             filter.Decide(value, type, client, out _, out RuleOrigin? origin) != DomainFilter.Action.Block)
             return false;
         if (capture && origin is not null)
-            reason = new QueryReason(origin.Source, origin.Text, new string(value), answerType);
+            reason = new QueryReason(origin.Source, origin.DisplayRule, new string(value), answerType);
         return true;
     }
 

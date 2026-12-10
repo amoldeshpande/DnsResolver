@@ -9,7 +9,7 @@ internal sealed class ServiceState : IDisposable
 {
     internal sealed record Edit(string Upstream, string[]? FallbackUpstreams, string CustomRules, ClientRegistration[]? Clients,
         ServicePolicy? GlobalServicePolicy, BlockingResponse.BlockingSettings? Blocking, string[]? SafeSearchProviders,
-        bool DisableIpv6);
+        bool DisableIpv6, bool NeverForwardPrivateReverseLookups);
     internal sealed record Data(Edit Settings, string? Salt, string? Password, LocalRewrites.Entry[]? Rewrites,
         FilterLists.StoredList[]? Lists, FilterLists.StoredList[]? SafeBrowsingLists, int ListRefreshHours,
         bool QueryLogging, int LogRetentionDays, int StatisticsRetentionDays, string[]? ExcludedLogDomains,
@@ -22,6 +22,7 @@ internal sealed class ServiceState : IDisposable
     private readonly string path;
     private readonly string setupPath;
     private readonly string listErrorPath;
+    private readonly string subscriptionDirectory;
     private readonly IPAddress[] dnsAddresses;
     private readonly int dnsPort;
     private readonly object gate = new();
@@ -58,14 +59,19 @@ internal sealed class ServiceState : IDisposable
         this.dnsAddresses = dnsAddresses;
         this.dnsPort = dnsPort;
         path = Path.Combine(directory, "state.json");
+        subscriptionDirectory = Path.Combine(directory, "subscriptions");
         setupPath = Path.Combine(directory, "setup-code.txt");
         listErrorPath = Path.Combine(directory, "filter-list-error.log");
         data = File.Exists(path)
             ? JsonSerializer.Deserialize(File.ReadAllText(path), DiskJson.Default.Data) ?? throw new IOException("Invalid state.json.")
-            : new Data(new Edit("1.1.1.1:53", [], "", [], null, BlockingResponse.DefaultSettings, null, false), null, null, null,
+            : new Data(new Edit("1.1.1.1:53", [], "", [], null, BlockingResponse.DefaultSettings, null, false, false), null, null, null,
                 [], [NewSafeBrowsingList()], 0, false, 14, 30, [], TraceLevels.Defaults);
+        Directory.CreateDirectory(subscriptionDirectory);
+        bool migrated = FilterLists.MigrateRules(data.Lists ?? [], subscriptionDirectory) |
+            FilterLists.MigrateRules(data.SafeBrowsingLists ?? [], subscriptionDirectory);
         data = data with { ExcludedLogDomains = data.ExcludedLogDomains ?? [] };
         data = data with { SafeBrowsingLists = data.SafeBrowsingLists ?? [NewSafeBrowsingList()] };
+        FilterLists.Cleanup(subscriptionDirectory, data.Lists ?? [], data.SafeBrowsingLists);
         ClientRegistration[] registrations = data.Settings.Clients ?? [];
         data = data with { Settings = data.Settings with
             { Clients = registrations, Blocking = data.Settings.Blocking ?? BlockingResponse.DefaultSettings,
@@ -75,12 +81,15 @@ internal sealed class ServiceState : IDisposable
         Logs.Statistics.RetentionDays = data.StatisticsRetentionDays > 0 ? data.StatisticsRetentionDays : 30;
         TraceLevels diagnostics = data.Diagnostics ?? TraceLevels.Defaults;
         data = data with { Diagnostics = diagnostics };
+        if (migrated)
+            Save(data);
         Logs.TraceLevels = diagnostics;
         recent.SetExcludedDomains(data.ExcludedLogDomains);
-        var filter = Compile(data.Settings.CustomRules, data.Lists ?? [], data.SafeBrowsingLists ?? [],
+        var filter = Compile(data.Settings.CustomRules, data.Lists ?? [], data.SafeBrowsingLists ?? [], subscriptionDirectory,
             new NamedClients(registrations, data.Settings.GlobalServicePolicy, data.Settings.SafeSearchProviders));
         Resolver = new Resolver(filter, ParseUpstreams(data.Settings, [], false),
-            new BlockingResponse(data.Settings.Blocking!), TimeProvider.System, data.Settings.DisableIpv6);
+            new BlockingResponse(data.Settings.Blocking!), TimeProvider.System, data.Settings.DisableIpv6,
+            data.Settings.NeverForwardPrivateReverseLookups);
         if (data.Rewrites is { Length: > 0 } rewrites)
             Resolver.UpdateLocalRewrites(new LocalRewrites(rewrites));
         status = FilterStatus("Ready", filter);
@@ -216,6 +225,8 @@ internal sealed class ServiceState : IDisposable
             changes.Add($"Blocking {before.Blocking} -> {after.Blocking}");
         if (before.DisableIpv6 != after.DisableIpv6)
             changes.Add($"IPv6 DNS answers {(after.DisableIpv6 ? "disabled" : "enabled")}");
+        if (before.NeverForwardPrivateReverseLookups != after.NeverForwardPrivateReverseLookups)
+            changes.Add($"Private reverse lookup forwarding {(after.NeverForwardPrivateReverseLookups ? "disabled" : "enabled")}");
         if (before.CustomRules != after.CustomRules)
         {
             var oldRules = FilterLists.Lines(before.CustomRules).ToHashSet(StringComparer.Ordinal);
@@ -456,13 +467,13 @@ internal sealed class ServiceState : IDisposable
     {
         var (edit, upstreams, clients, blocking) = prepared;
         Volatile.Write(ref status, status with { Message = "Updating" });
-        DomainFilter compiled = Compile(edit.CustomRules, data.Lists ?? [], data.SafeBrowsingLists ?? [], clients);
+        DomainFilter compiled = Compile(edit.CustomRules, data.Lists ?? [], data.SafeBrowsingLists ?? [], subscriptionDirectory, clients);
         lock (gate)
         {
             Logs.Change(actor, "Resolver settings", DescribeChanges(data.Settings, edit), () =>
             {
                 Save(data with { Settings = edit });
-                Resolver.Update(compiled, upstreams, blocking, edit.DisableIpv6);
+                Resolver.Update(compiled, upstreams, blocking, edit.DisableIpv6, edit.NeverForwardPrivateReverseLookups);
             });
         }
         Volatile.Write(ref status, FilterStatus("Applied", compiled));
@@ -487,7 +498,8 @@ internal sealed class ServiceState : IDisposable
                 if (entries.Any(entry => entry.Url == uri.AbsoluteUri && entry.Allowlist == change.Allowlist))
                     throw new ArgumentException("This filter list already exists.");
                 index = entries.Length;
-                entries = [.. entries, new FilterLists.StoredList(Guid.NewGuid(), uri.AbsoluteUri, change.Allowlist, true, null, null, "", null)];
+                entries = [.. entries, new FilterLists.StoredList(Guid.NewGuid(), uri.AbsoluteUri, change.Allowlist,
+                    true, null, null, null, null, null)];
             }
             else if (index < 0)
                 throw new ArgumentException("This filter list no longer exists.");
@@ -544,7 +556,8 @@ internal sealed class ServiceState : IDisposable
             {
                 Uri uri = new(url!, UriKind.Absolute);
                 index = entries.Length;
-                entries = [.. entries, new FilterLists.StoredList(Guid.NewGuid(), uri.AbsoluteUri, false, true, null, null, "", null)];
+                entries = [.. entries, new FilterLists.StoredList(Guid.NewGuid(), uri.AbsoluteUri, false,
+                    true, null, null, null, null, null)];
             }
             else if (index < 0)
                 throw new ArgumentException("This Safe Browsing list no longer exists.");
@@ -560,14 +573,14 @@ internal sealed class ServiceState : IDisposable
             {
                 if (action == "scheduled refresh" && !FilterLists.IsDue(entries[index], ListRefreshHours, DateTimeOffset.UtcNow))
                     return;
-                entries[index] = FilterLists.Refresh(entries[index], client, stop.Token, out Exception? failure)
+                entries[index] = FilterLists.Refresh(entries[index], client, stop.Token, subscriptionDirectory, out Exception? failure)
                     with { LastAttempt = DateTimeOffset.UtcNow };
                 if (failure is not null && !stop.IsCancellationRequested)
                     WriteListRefreshFailure(entries[index], failure, "Safe Browsing");
             }
 
             Edit edit = Settings;
-            DomainFilter compiled = Compile(edit.CustomRules, data.Lists ?? [], entries,
+            DomainFilter compiled = Compile(edit.CustomRules, data.Lists ?? [], entries, subscriptionDirectory,
                 new NamedClients(edit.Clients ?? [], edit.GlobalServicePolicy, edit.SafeSearchProviders));
             lock (gate)
             {
@@ -577,7 +590,9 @@ internal sealed class ServiceState : IDisposable
                 Logs.Change(actor, "Safe Browsing " + action, detail, () =>
                 {
                     Save(data with { SafeBrowsingLists = entries });
-                    Resolver.Update(compiled, ParseUpstreams(edit, Resolver.Upstreams, true), new BlockingResponse(edit.Blocking!), edit.DisableIpv6);
+                    FilterLists.Cleanup(subscriptionDirectory, data.Lists ?? [], entries);
+                    Resolver.Update(compiled, ParseUpstreams(edit, Resolver.Upstreams, true), new BlockingResponse(edit.Blocking!),
+                        edit.DisableIpv6, edit.NeverForwardPrivateReverseLookups);
                 });
             }
             Volatile.Write(ref status, FilterStatus("Applied", compiled));
@@ -625,7 +640,7 @@ internal sealed class ServiceState : IDisposable
                 entries[index] = entries[index] with { Enabled = action == "enable" };
             else
             {
-                entries[index] = FilterLists.Refresh(entries[index], client, stop.Token, out Exception? failure)
+                entries[index] = FilterLists.Refresh(entries[index], client, stop.Token, subscriptionDirectory, out Exception? failure)
                     with { LastAttempt = DateTimeOffset.UtcNow };
                 if (failure is not null && !stop.IsCancellationRequested)
                 {
@@ -645,7 +660,7 @@ internal sealed class ServiceState : IDisposable
             }
 
             Edit edit = Settings;
-            DomainFilter compiled = Compile(edit.CustomRules, entries, data.SafeBrowsingLists ?? [],
+            DomainFilter compiled = Compile(edit.CustomRules, entries, data.SafeBrowsingLists ?? [], subscriptionDirectory,
                 new NamedClients(edit.Clients ?? [], edit.GlobalServicePolicy, edit.SafeSearchProviders));
             lock (gate)
             {
@@ -655,7 +670,9 @@ internal sealed class ServiceState : IDisposable
                 Logs.Change(actor, "Filter list " + action, detail, () =>
                 {
                     Save(data with { Lists = entries });
-                    Resolver.Update(compiled, ParseUpstreams(edit, Resolver.Upstreams, true), new BlockingResponse(edit.Blocking!), edit.DisableIpv6);
+                    FilterLists.Cleanup(subscriptionDirectory, entries, data.SafeBrowsingLists ?? []);
+                    Resolver.Update(compiled, ParseUpstreams(edit, Resolver.Upstreams, true), new BlockingResponse(edit.Blocking!),
+                        edit.DisableIpv6, edit.NeverForwardPrivateReverseLookups);
                 });
             }
             Volatile.Write(ref status, FilterStatus("Applied", compiled));
@@ -687,19 +704,20 @@ internal sealed class ServiceState : IDisposable
     }
 
     private static DomainFilter Compile(string custom, FilterLists.StoredList[] entries,
-        FilterLists.StoredList[] safeBrowsing, NamedClients clients)
+        FilterLists.StoredList[] safeBrowsing, string subscriptionDirectory, NamedClients clients)
     {
-        var allowlist = new DomainFilter(FilterLists.Rules(entries, true), clients);
+        var allowlist = new DomainFilter(FilterLists.Rules(entries, true, subscriptionDirectory), clients);
         return new DomainFilter(FilterLists.Lines(custom).Select(static line => new DomainFilter.Input(line, "Custom rules"))
-            .Concat(FilterLists.Rules(entries, false))
-            .Concat(safeBrowsing.SelectMany(static entry => FilterLists.Rules(entry, "Safe Browsing: " + entry.Url))), clients)
+            .Concat(FilterLists.Rules(entries, false, subscriptionDirectory))
+            .Concat(safeBrowsing.SelectMany(entry => FilterLists.Rules(entry,
+                "Safe Browsing: " + entry.Url, subscriptionDirectory))), clients)
         {
             Allowlist = allowlist.RuleCount == 0 && allowlist.Unsupported == 0 ? null : allowlist
         };
     }
 
     private static FilterLists.StoredList NewSafeBrowsingList() =>
-        new(Guid.NewGuid(), SafeBrowsingUrl, false, true, null, null, "", null);
+        new(Guid.NewGuid(), SafeBrowsingUrl, false, true, null, null, null, null, null);
 
     private static Status FilterStatus(string message, DomainFilter filter) =>
         new(message, filter.RuleCount + (filter.Allowlist?.RuleCount ?? 0),

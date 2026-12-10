@@ -60,7 +60,15 @@ internal sealed class DomainFilter
                 if (badfilter)
                     disabled.Add(suffix with { Types = null, Clients = null, ExcludedDomains = null, Regex = null });
                 else
-                    suffixRules.Add((suffix, RuleOrigin.Create(line, input.Source)));
+                {
+                    bool simpleSuffix = suffix.Anchor == Anchor.Domain && suffix.Ending == Ending.Separator &&
+                        suffix.Types is null && suffix.Clients is null && suffix.Tags == default &&
+                        suffix.ExcludedDomains is null && suffix.Regex is null && !suffix.Domain.Contains('*');
+                    RuleOrigin origin = simpleSuffix
+                        ? RuleOrigin.CreateSuffix(suffix.Domain, input.Source, suffix.Exception, suffix.Important)
+                        : RuleOrigin.Create(line, input.Source);
+                    suffixRules.Add((suffix, origin));
+                }
             }
             else if (IsDomain(line) || IsIpv6(line))
             {
