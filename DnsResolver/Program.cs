@@ -6,7 +6,17 @@ if (args.Length == 1 && args[0] == "--service")
     string root = Path.Combine(AppContext.BaseDirectory, "data");
     if (!WindowsServiceHelpers.IsWindowsService())
     {
-        Console.Error.WriteLine("Start adguard through Windows Services, or use --serve in a console.");
+        string message = "Windows did not identify this process as a service. Start adguard through the Service Control Manager, or use --serve in a console.";
+        Console.Error.WriteLine(message);
+        try
+        {
+            Directory.CreateDirectory(root);
+            File.AppendAllText(Path.Combine(root, "startup-error.txt"),
+                $"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff zzz} | {message}{Environment.NewLine}");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+        }
         return 1;
     }
     try

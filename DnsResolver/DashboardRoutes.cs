@@ -32,6 +32,21 @@ internal static class DashboardRoutes
             }
             catch (FileNotFoundException) { return Results.NotFound(); }
         });
+        app.MapGet("/dashboard/client-activity", (HttpContext context) =>
+        {
+            if (!ServiceApp.Valid(context, runtime.State))
+                return Results.Redirect("/");
+            if (!IPAddress.TryParse(context.Request.Query["client"], out IPAddress? address))
+                return Results.BadRequest("A valid client IP address is required.");
+
+            DateTime now = DateTime.UtcNow;
+            DateTime through = new(now.Year, now.Month, now.Day, now.Hour, 0, 0, DateTimeKind.Utc);
+            DateTime from = through.AddHours(-23);
+            var filter = new DashboardStatistics.Filter(from, through, address.ToString(), null, null, null, null,
+                [DashboardStatistics.Dimension.Domain]);
+            DashboardStatistics.Breakdown activity = runtime.State.Logs.Statistics.Query(filter);
+            return Html(Dashboard.ClientActivityPage(address.ToString(), null, activity, from, through), 200);
+        });
         app.MapGet("/dashboard/{page}", (HttpContext context, string page) =>
         {
             if (!Dashboard.HasPage(page))
@@ -114,6 +129,12 @@ internal static class DashboardRoutes
                             throw new ArgumentException("Enter a valid statistics retention period in days.");
                         runtime.State.SetStatisticsRetention(statisticsDays, actor);
                         return Redirect(page, "saved");
+                    case ("logs", "diagnostics"):
+                        var diagnosticLevels = new TraceLevels(form["default"].ToString(), form["resolver"].ToString(),
+                            form["upstream"].ToString(), form["filtering"].ToString(), form["hostMetrics"].ToString(),
+                            form["admin"].ToString(), form["storage"].ToString());
+                        runtime.State.SetDiagnosticLevels(diagnosticLevels, actor);
+                        return Redirect(page, "saved");
                     case ("settings", "log-exclusions"):
                         runtime.State.SetLogExclusions(form["domains"].ToString(), actor);
                         return Redirect(page, "saved");
@@ -177,6 +198,7 @@ internal static class DashboardRoutes
                     return Results.Redirect($"/dashboard/queries?status=allow-added&domain={Uri.EscapeDataString(allowDomain)}");
                 return queued ? Redirect(page, action == "list" ? "queued" : "saved") :
                     Html(Dashboard.Page(page, runtime.State, recent, "An update is already queued. Try again shortly.", true, null, null, null, null, queryFilter, runtime.HostMetrics), 409);
+
             }
             catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException)
             {

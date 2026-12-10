@@ -12,7 +12,8 @@ internal sealed class ServiceState : IDisposable
         bool DisableIpv6);
     internal sealed record Data(Edit Settings, string? Salt, string? Password, LocalRewrites.Entry[]? Rewrites,
         FilterLists.StoredList[]? Lists, FilterLists.StoredList[]? SafeBrowsingLists, int ListRefreshHours,
-        bool QueryLogging, int LogRetentionDays, int StatisticsRetentionDays, string[]? ExcludedLogDomains);
+        bool QueryLogging, int LogRetentionDays, int StatisticsRetentionDays, string[]? ExcludedLogDomains,
+        TraceLevels? Diagnostics);
     internal sealed record Status(string Message, int Rules, int Unsupported);
 
     internal const string SafeBrowsingUrl = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.medium.txt";
@@ -62,7 +63,7 @@ internal sealed class ServiceState : IDisposable
         data = File.Exists(path)
             ? JsonSerializer.Deserialize(File.ReadAllText(path), DiskJson.Default.Data) ?? throw new IOException("Invalid state.json.")
             : new Data(new Edit("1.1.1.1:53", [], "", [], null, BlockingResponse.DefaultSettings, null, false), null, null, null,
-                [], [NewSafeBrowsingList()], 0, false, 14, 30, []);
+                [], [NewSafeBrowsingList()], 0, false, 14, 30, [], TraceLevels.Defaults);
         data = data with { ExcludedLogDomains = data.ExcludedLogDomains ?? [] };
         data = data with { SafeBrowsingLists = data.SafeBrowsingLists ?? [NewSafeBrowsingList()] };
         ClientRegistration[] registrations = data.Settings.Clients ?? [];
@@ -72,6 +73,9 @@ internal sealed class ServiceState : IDisposable
         Logs.QueryEnabled = data.QueryLogging;
         Logs.RetentionDays = data.LogRetentionDays is >= 1 and <= 365 ? data.LogRetentionDays : 14;
         Logs.Statistics.RetentionDays = data.StatisticsRetentionDays > 0 ? data.StatisticsRetentionDays : 30;
+        TraceLevels diagnostics = data.Diagnostics ?? TraceLevels.Defaults;
+        data = data with { Diagnostics = diagnostics };
+        Logs.TraceLevels = diagnostics;
         recent.SetExcludedDomains(data.ExcludedLogDomains);
         var filter = Compile(data.Settings.CustomRules, data.Lists ?? [], data.SafeBrowsingLists ?? [],
             new NamedClients(registrations, data.Settings.GlobalServicePolicy, data.Settings.SafeSearchProviders));
@@ -151,6 +155,27 @@ internal sealed class ServiceState : IDisposable
                 });
         }
     }
+
+    public void SetDiagnosticLevels(TraceLevels levels, ResolverLogs.AuditActor actor)
+    {
+        if (!levels.IsValid())
+            throw new ArgumentException("Choose a valid diagnostic logging level for every area.");
+        lock (gate)
+        {
+            TraceLevels previous = Logs.TraceLevels;
+            string detail = $"Default {previous.Default} -> {levels.Default}; resolver {LevelText(previous.Resolver)} -> {LevelText(levels.Resolver)}; " +
+                $"upstream {LevelText(previous.Upstream)} -> {LevelText(levels.Upstream)}; filtering {LevelText(previous.Filtering)} -> {LevelText(levels.Filtering)}; " +
+                $"host metrics {LevelText(previous.HostMetrics)} -> {LevelText(levels.HostMetrics)}; administration {LevelText(previous.Admin)} -> {LevelText(levels.Admin)}; " +
+                $"storage {LevelText(previous.Storage)} -> {LevelText(levels.Storage)}";
+            Logs.Change(actor, "Diagnostic logging levels", detail, () =>
+            {
+                Save(data with { Diagnostics = levels });
+                Logs.TraceLevels = levels;
+            });
+        }
+    }
+
+    private static string LevelText(string? level) => string.IsNullOrEmpty(level) ? "Default" : level;
 
     public void SetLogExclusions(string text, ResolverLogs.AuditActor actor)
     {

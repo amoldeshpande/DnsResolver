@@ -54,15 +54,30 @@ internal sealed class RollingLog
             .OrderByDescending(static file => file.LastWriteTimeUtc).ToArray()
         : [];
 
-    public void Purge(DateTime cutoff)
+    public int Purge(DateTime cutoff, Action<string, Exception> reportFailure)
     {
         if (!Directory.Exists(directory))
-            return;
-        IEnumerable<FileInfo> files = new DirectoryInfo(directory).EnumerateFiles(category + "-*.log")
-            .Concat(new DirectoryInfo(directory).EnumerateFiles(category + "-*.jsonl"));
-        foreach (FileInfo file in files)
-            if (file.LastWriteTimeUtc < cutoff)
-                file.Delete();
+            return 0;
+        int removed = 0;
+        foreach (string pattern in new[] { category + "-*.log", category + "-*.jsonl" })
+        {
+            IEnumerable<FileInfo> files;
+            try { files = new DirectoryInfo(directory).EnumerateFiles(pattern).ToArray(); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                reportFailure(directory, error);
+                continue;
+            }
+            foreach (FileInfo file in files)
+            {
+                if (file.LastWriteTimeUtc >= cutoff || (file.Attributes & FileAttributes.ReparsePoint) != 0)
+                    continue;
+                try { file.Delete(); removed++; }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                { reportFailure(file.FullName, error); }
+            }
+        }
+        return removed;
     }
 
     public static byte[] TextLine(string line) => Encoding.UTF8.GetBytes(line + "\r\n");

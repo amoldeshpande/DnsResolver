@@ -30,7 +30,7 @@ if (Test-Path -LiteralPath $directory) {
 }
 $program = Join-Path $directory 'adguard.exe'
 $data = Join-Path $directory 'data'
-$account = 'NT SERVICE\adguard'
+$account = 'NT AUTHORITY\LocalService'
 $source = $directory
 if ($PSBoundParameters.ContainsKey('PublishDirectory')) {
     $publishPath = Resolve-Path -LiteralPath $PublishDirectory
@@ -119,10 +119,10 @@ if ($existingService) { Invoke-Sc $configArguments } else { Invoke-Sc $createArg
 if ($existingData) {
     Remove-Item -LiteralPath $data -Recurse -Force
 }
-icacls.exe $directory /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' "${account}:(OI)(CI)RX" | Out-Null
+icacls.exe $directory /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX' | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Could not set access on the installation directory.' }
 $null = [IO.Directory]::CreateDirectory($data)
-icacls.exe $data /grant:r "${account}:(OI)(CI)M" | Out-Null
+icacls.exe $data /grant:r '*S-1-5-19:(OI)(CI)M' | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Could not set access on the service data directory.' }
 $listeners = @{
     DnsAddresses = @($LanAddress.ToString())

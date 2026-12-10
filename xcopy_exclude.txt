@@ -1,4 +1,5 @@
 \Images\
+\publish-check\
 \reports\
 \test-work\
 \DnsResolver-win-x64\

@@ -1,12 +1,12 @@
-using System.Collections.Concurrent;
-using System.Text.Json;
 using System.Threading.Channels;
+using Microsoft.Data.Sqlite;
 
 internal sealed class ResolverLogs : IDisposable
 {
+    internal sealed record Diagnostic(DateTimeOffset Time, TraceLevel Level, string Area, string Event, string Details);
     internal sealed record Event(DateTimeOffset Time, string Action, string Actor, string Outcome, string Detail,
         Guid? ChangeId, long Count);
-    internal sealed record Disk(long Logs, long Configuration, long Binaries, double? AvailablePercent);
+    internal sealed record Disk(long Logs, long Configuration, long Statistics, long Binaries, double? AvailablePercent);
     internal sealed record AuditActor(string Name)
     {
         public static AuditActor Scheduler { get; } = new("Scheduler");
@@ -21,18 +21,30 @@ internal sealed class ResolverLogs : IDisposable
     private readonly string directory;
     public DashboardStatistics Statistics { get; }
     private readonly Channel<RecentQueries.Query> queue = Channel.CreateBounded<RecentQueries.Query>(2048);
+    private readonly Channel<Diagnostic> diagnostics = Channel.CreateBounded<Diagnostic>(new BoundedChannelOptions(DiagnosticQueueCapacity)
+    {
+        FullMode = BoundedChannelFullMode.Wait,
+        SingleReader = true,
+        SingleWriter = false
+    });
     private readonly SemaphoreSlim wake = new(0);
-    private readonly ConcurrentDictionary<(string Action, string Detail), long> errors = new();
     private readonly Task worker;
     private volatile bool stopping;
     private int disposed;
     private volatile bool queryEnabled;
     private long dropped;
     private long upstreamFailures;
+    private long diagnosticDropped;
     private int retentionDays = 14;
-    private volatile bool maintenanceReady;
+    private int cleanupRequested = 1;
+    private TraceLevels traceLevels = TraceLevels.Defaults;
     private Disk? disk;
     private string? writeError;
+    private const int DiagnosticQueueCapacity = 4096;
+    private const int DiagnosticBatchSize = 128;
+    private const int DiagnosticTextLimit = 8192;
+    private const int DiskUsageRefreshMinutes = 5;
+    private const int LogCleanupIntervalDays = 1;
     public bool QueryEnabled { get => queryEnabled; set => queryEnabled = value; }
     public int RetentionDays
     {
@@ -40,16 +52,19 @@ internal sealed class ResolverLogs : IDisposable
         set
         {
             Volatile.Write(ref retentionDays, value);
-            if (!maintenanceReady)
-            {
-                maintenanceReady = true;
-                wake.Release();
-            }
+            Interlocked.Exchange(ref cleanupRequested, 1);
+            wake.Release();
         }
     }
     public long Dropped => Interlocked.Read(ref dropped);
+    public long DiagnosticDropped => Interlocked.Read(ref diagnosticDropped);
     public Disk? DiskUsage => Volatile.Read(ref disk);
     public string? WriteError => Volatile.Read(ref writeError);
+    public TraceLevels TraceLevels
+    {
+        get => Volatile.Read(ref traceLevels);
+        set => Volatile.Write(ref traceLevels, value);
+    }
 
     public ResolverLogs(string root)
     {
@@ -75,15 +90,22 @@ internal sealed class ResolverLogs : IDisposable
             wake.Release();
     }
 
-    public void Error(string action, string detail)
+    public void WriteTrace(TraceLevel level, string area, string eventName, string details)
     {
-        if (detail.Length > 4096)
-            detail = detail[..4096];
-        var key = (action, detail);
-        if (errors.Count >= 64 && !errors.ContainsKey(key))
-            key = ("Service errors", "Additional distinct errors occurred.");
-        errors.AddOrUpdate(key, 1, static (_, count) => count + 1);
+        if (!TraceLevels.Allows(area, level))
+            return;
+
+        var entry = new Diagnostic(DateTimeOffset.Now, level, Limit(area), Limit(eventName), Limit(details));
+        if (!diagnostics.Writer.TryWrite(entry))
+            Interlocked.Increment(ref diagnosticDropped);
+        else if (diagnostics.Reader.Count == DiagnosticBatchSize)
+            wake.Release();
     }
+
+    public void Error(string action, string detail) => WriteTrace(TraceLevel.Error, "Administration", action, detail);
+
+    private static string Limit(string value) => value.Length <= DiagnosticTextLimit
+        ? value : value[..DiagnosticTextLimit] + "... (truncated)";
 
     public void Change(AuditActor actor, string action, string detail, Action apply)
     {
@@ -116,7 +138,7 @@ internal sealed class ResolverLogs : IDisposable
     private void Audit(AuditActor actor, string action, string outcome, string detail, Guid id)
     {
         var entry = new Event(DateTimeOffset.Now, action, actor.Name, outcome, detail, id, 1);
-        audit.Write(RollingLog.TextLine(EventLine(entry)), true).GetAwaiter().GetResult();
+            audit.Write(RollingLog.TextLine(AuditLine(entry)), true).GetAwaiter().GetResult();
     }
 
     public FileInfo[] Files(string kind) => kind switch
@@ -126,37 +148,46 @@ internal sealed class ResolverLogs : IDisposable
 
     private async Task Work()
     {
-        DateTime nextMaintenance = DateTime.MinValue;
-        DateTime nextStatisticsFlush = DateTime.UtcNow.AddMinutes(1);
+        DateTime nextCleanup = DateTime.MinValue;
+        DateTime nextDiskUsage = DateTime.MinValue;
+        DateTime nextStatisticsFlush = DateTime.UtcNow.AddSeconds(30);
         do
         {
             await FlushQueries().ConfigureAwait(false);
-            await FlushErrors().ConfigureAwait(false);
+            await FlushDiagnostics().ConfigureAwait(false);
             DateTime now = DateTime.UtcNow;
             if (now >= nextStatisticsFlush)
             {
                 FlushStatistics(now);
-                nextStatisticsFlush = now.AddMinutes(1);
+                nextStatisticsFlush = now.AddSeconds(30);
             }
-            if (maintenanceReady && now >= nextMaintenance)
+            if (Interlocked.Exchange(ref cleanupRequested, 0) != 0 || now >= nextCleanup)
             {
-                Maintain(now);
-                nextMaintenance = now.AddMinutes(1);
+                PurgeExpiredLogs(now);
+                nextCleanup = now.AddDays(LogCleanupIntervalDays);
             }
-            if (!stopping && queue.Reader.Count < 256)
+            if (now >= nextDiskUsage)
+            {
+                UpdateDiskUsage();
+                nextDiskUsage = now.AddMinutes(DiskUsageRefreshMinutes);
+            }
+            if (!stopping && queue.Reader.Count < 256 && diagnostics.Reader.Count < DiagnosticBatchSize)
                 await wake.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
         }
-        while (!stopping || queue.Reader.Count != 0);
+        while (!stopping || queue.Reader.Count != 0 || diagnostics.Reader.Count != 0);
         FlushStatistics(DateTime.UtcNow);
     }
 
     private void FlushStatistics(DateTime now)
     {
         try { Statistics.Flush(now); }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SqliteException)
         {
-            Error("Dashboard statistics write failed", error.Message);
-            Volatile.Write(ref writeError, "Dashboard statistics could not be saved: " + error.Message);
+            string detail = error is SqliteException sqlite
+                ? $"SQLite error {sqlite.SqliteErrorCode} (extended {sqlite.SqliteExtendedErrorCode}): {sqlite.Message}"
+                : error.Message;
+            WriteTrace(TraceLevel.Error, "Storage", "Dashboard statistics write failed", detail);
+            Volatile.Write(ref writeError, "Dashboard statistics could not be saved: " + detail);
         }
     }
 
@@ -175,60 +206,77 @@ internal sealed class ResolverLogs : IDisposable
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             Interlocked.Add(ref dropped, count);
-            Error("DNS query log write failed", error.Message);
+            WriteTrace(TraceLevel.Error, "Storage", "DNS query log write failed", error.Message);
         }
     }
 
-    private async Task FlushErrors()
+    private async Task FlushDiagnostics()
     {
         long failed = Interlocked.Exchange(ref upstreamFailures, 0);
         if (failed != 0)
-            errors.AddOrUpdate(("DNS resolution failed", "An upstream exchange failed or returned SERVFAIL."), failed,
-                (_, count) => count + failed);
-        foreach (var key in errors.Keys)
+            WriteTrace(TraceLevel.Error, "Upstream", "DNS exchange failures",
+                $"{failed} upstream exchanges failed or returned SERVFAIL since the previous report.");
+
+        using var buffer = new MemoryStream();
+        int count = 0;
+        while (count < DiagnosticBatchSize && diagnostics.Reader.TryRead(out Diagnostic? entry))
         {
-            if (!errors.TryRemove(key, out long count))
-                continue;
-            try
-            {
-                var entry = new Event(DateTimeOffset.Now, key.Action, "Resolver", "Error", key.Detail, null, count);
-                await service.Write(RollingLog.TextLine(EventLine(entry)), false).ConfigureAwait(false);
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            {
-                errors.AddOrUpdate(key, count, (_, pending) => pending + count);
-                Volatile.Write(ref writeError, "The service log could not be written: " + error.Message);
-            }
+            buffer.Write(RollingLog.TextLine(DiagnosticLine(entry)));
+            count++;
+        }
+
+        long droppedCount = Interlocked.Exchange(ref diagnosticDropped, 0);
+        if (droppedCount != 0)
+            buffer.Write(RollingLog.TextLine(DiagnosticLine(new Diagnostic(DateTimeOffset.Now, TraceLevel.Warning,
+                "Storage", "Diagnostic entries were dropped",
+                $"The in-memory queue was full; {droppedCount} entries could not be queued."))));
+        if (count == 0 && droppedCount == 0)
+            return;
+
+        try { await service.Write(buffer.ToArray(), false).ConfigureAwait(false); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Interlocked.Add(ref diagnosticDropped, count + droppedCount);
+            Volatile.Write(ref writeError, "The service log could not be written: " + error.Message);
         }
     }
 
-    private void Maintain(DateTime now)
+    private void PurgeExpiredLogs(DateTime now)
+    {
+        DateTime cutoff = now.AddDays(-RetentionDays);
+        int removed = audit.Purge(cutoff, ReportPurgeFailure) +
+            service.Purge(cutoff, ReportPurgeFailure) + queries.Purge(cutoff, ReportPurgeFailure);
+        WriteTrace(TraceLevel.Information, "Storage", "Expired log cleanup completed",
+            $"Removed {removed} file(s) older than {RetentionDays} day(s).");
+    }
+
+    private void ReportPurgeFailure(string path, Exception error) =>
+        WriteTrace(TraceLevel.Warning, "Storage", "Could not delete an expired log file",
+            $"File: {path}; {error.GetType().Name}: {error.Message}");
+
+    private void UpdateDiskUsage()
     {
         try
         {
-            DateTime cutoff = now.AddDays(-RetentionDays);
-            audit.Purge(cutoff);
-            service.Purge(cutoff);
-            queries.Purge(cutoff);
             var drive = new DriveInfo(Path.GetPathRoot(root)!);
             long total = drive.TotalSize;
             double? availablePercent = total > 0 ? 100d * drive.AvailableFreeSpace / total : null;
             long existingLogs = ExistingFileSize("filter-list-error.log") + ExistingFileSize("startup-error.txt");
             long statisticsBytes = Size(Path.Combine(root, "statistics"), null);
-            long logBytes = Size(directory, null) + statisticsBytes + existingLogs;
+            long logBytes = Size(directory, null) + existingLogs;
             long configBytes = Math.Max(0, Size(root, directory) - statisticsBytes - existingLogs);
             long binaries = string.Equals(Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar),
                 root.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase)
                 ? 0 : Size(AppContext.BaseDirectory, root);
-            Volatile.Write(ref disk, new Disk(logBytes, configBytes, binaries, availablePercent));
+            Volatile.Write(ref disk, new Disk(logBytes, configBytes, statisticsBytes, binaries, availablePercent));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            Error("Log maintenance failed", error.Message);
+            WriteTrace(TraceLevel.Warning, "Storage", "Could not update disk usage", error.Message);
         }
     }
 
-    private static string EventLine(Event entry)
+    private static string AuditLine(Event entry)
     {
         string level = entry.Outcome == "Error" ? "ERROR" : "AUDIT";
         string line = $"{LogTime(entry.Time)} | {level} | Action: {LogField(entry.Action)} | Who: {LogField(entry.Actor)} | Result: {LogField(entry.Outcome)} | Details: {LogField(entry.Detail.Length == 0 ? "-" : entry.Detail)}";
@@ -237,6 +285,14 @@ internal sealed class ResolverLogs : IDisposable
         if (entry.Count > 1)
             line += $" | Count: {entry.Count}";
         return line;
+    }
+
+    private static string DiagnosticLine(Diagnostic entry)
+    {
+        string[] details = (entry.Details.Length == 0 ? "No additional details." : entry.Details)
+            .Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        string firstLine = $"{LogTime(entry.Time)} [{entry.Level.ToString().ToUpperInvariant()}] {LogField(entry.Area)}: {LogField(entry.Event)}. {LogField(details[0])}";
+        return firstLine + string.Concat(details.Skip(1).Select(static line => Environment.NewLine + "    " + LogField(line)));
     }
 
     private static string QueryLine(RecentQueries.Query query)
@@ -283,12 +339,22 @@ internal sealed class ResolverLogs : IDisposable
         if (!Directory.Exists(folder))
             return 0;
         long bytes = 0;
-        foreach (var file in new DirectoryInfo(folder).EnumerateFileSystemInfos())
+        IEnumerable<FileSystemInfo> entries;
+        try { entries = new DirectoryInfo(folder).EnumerateFileSystemInfos().ToArray(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            throw new IOException($"Could not inspect '{folder}' while measuring application storage.", error);
+        }
+        foreach (var file in entries)
         {
             if ((file.Attributes & FileAttributes.ReparsePoint) != 0 ||
                 string.Equals(file.FullName, excluded, StringComparison.OrdinalIgnoreCase))
                 continue;
-            bytes += file is FileInfo info ? info.Length : Size(file.FullName, excluded);
+            try { bytes += file is FileInfo info ? info.Length : Size(file.FullName, excluded); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                throw new IOException($"Could not measure '{file.FullName}'.", error);
+            }
         }
         return bytes;
     }
@@ -301,6 +367,7 @@ internal sealed class ResolverLogs : IDisposable
         queue.Writer.TryComplete();
         wake.Release();
         worker.GetAwaiter().GetResult();
+        Statistics.Dispose();
         wake.Dispose();
     }
 }

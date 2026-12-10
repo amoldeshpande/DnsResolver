@@ -10,6 +10,8 @@ internal sealed class HostPerformance : IDisposable
     private const uint PdhStatusNewData = 1;
     private const int SampleIntervalSeconds = 10;
     private readonly CancellationTokenSource stop = new();
+    private readonly ResolverLogs logs;
+    private readonly Dictionary<string, uint> failures = new(StringComparer.Ordinal);
     private IntPtr query;
     private IntPtr cpuCounter;
     private IntPtr diskReadCounter;
@@ -17,6 +19,8 @@ internal sealed class HostPerformance : IDisposable
     private Task? sampler;
     private Snapshot? current;
     private int disposed;
+
+    public HostPerformance(ResolverLogs logs) => this.logs = logs;
 
     public Snapshot? Current => Volatile.Read(ref current);
 
@@ -28,18 +32,32 @@ internal sealed class HostPerformance : IDisposable
         ReadMemory(out ulong? used, out ulong? total);
         Volatile.Write(ref current, new Snapshot(null, used, total, null, null, DateTimeOffset.Now));
 
-        if (PdhOpenQuery(null, UIntPtr.Zero, out query) != 0)
+        uint status = PdhOpenQuery(null, UIntPtr.Zero, out query);
+        if (status != PdhStatusValidData)
+        {
+            ReportFailure("PDH query", "PdhOpenQueryW", status);
             return;
+        }
 
         cpuCounter = AddCounter("\\Processor(_Total)\\% Processor Time");
         diskReadCounter = AddCounter("\\PhysicalDisk(_Total)\\Disk Read Bytes/sec");
         diskWriteCounter = AddCounter("\\PhysicalDisk(_Total)\\Disk Write Bytes/sec");
-        if (PdhCollectQueryData(query) == 0)
+        status = PdhCollectQueryData(query);
+        if (status == PdhStatusValidData)
             sampler = Task.Run(SampleLoop);
+        else
+            ReportFailure("PDH query", "PdhCollectQueryData", status);
     }
 
-    private IntPtr AddCounter(string path) =>
-        PdhAddEnglishCounter(query, path, UIntPtr.Zero, out IntPtr counter) == 0 ? counter : IntPtr.Zero;
+    private IntPtr AddCounter(string path)
+    {
+        uint status = PdhAddEnglishCounter(query, path, UIntPtr.Zero, out IntPtr counter);
+        if (status != PdhStatusValidData)
+            ReportFailure(path, "PdhAddEnglishCounterW", status);
+        else
+            ReportRecovery(path);
+        return status == PdhStatusValidData ? counter : IntPtr.Zero;
+    }
 
     private async Task SampleLoop()
     {
@@ -48,12 +66,19 @@ internal sealed class HostPerformance : IDisposable
         {
             while (await timer.WaitForNextTickAsync(stop.Token))
             {
-                if (PdhCollectQueryData(query) != 0)
+                uint status = PdhCollectQueryData(query);
+                if (status != PdhStatusValidData)
+                {
+                    ReportFailure("PDH query", "PdhCollectQueryData", status);
                     continue;
+                }
+                ReportRecovery("PDH query");
 
                 ReadMemory(out ulong? used, out ulong? total);
-                Volatile.Write(ref current, new Snapshot(ReadCounter(cpuCounter), used, total,
-                    ReadCounter(diskReadCounter), ReadCounter(diskWriteCounter), DateTimeOffset.Now));
+                Volatile.Write(ref current, new Snapshot(
+                    ReadCounter(cpuCounter, "\\Processor(_Total)\\% Processor Time"), used, total,
+                    ReadCounter(diskReadCounter, "\\PhysicalDisk(_Total)\\Disk Read Bytes/sec"),
+                    ReadCounter(diskWriteCounter, "\\PhysicalDisk(_Total)\\Disk Write Bytes/sec"), DateTimeOffset.Now));
             }
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
@@ -61,12 +86,39 @@ internal sealed class HostPerformance : IDisposable
         }
     }
 
-    private static double? ReadCounter(IntPtr counter)
+    private double? ReadCounter(IntPtr counter, string path)
     {
-        if (counter == IntPtr.Zero || PdhGetFormattedCounterValue(counter, PdhFormatDouble,
-            out _, out CounterValue value) != 0 || value.Status > PdhStatusNewData)
+        if (counter == IntPtr.Zero)
             return null;
+        uint status = PdhGetFormattedCounterValue(counter, PdhFormatDouble, out _, out CounterValue value);
+        if (status != PdhStatusValidData)
+        {
+            ReportFailure(path, "PdhGetFormattedCounterValue", status);
+            return null;
+        }
+        if (value.Status > PdhStatusNewData)
+        {
+            ReportFailure(path, "Counter data status", value.Status);
+            return null;
+        }
+        ReportRecovery(path);
         return value.Value;
+    }
+
+    private void ReportFailure(string name, string call, uint status)
+    {
+        bool changed = !failures.TryGetValue(name, out uint previous) || previous != status;
+        failures[name] = status;
+        if (changed)
+            logs.WriteTrace(TraceLevel.Warning, "Host metrics", "Windows performance counter unavailable",
+                $"{name}; {call} returned status 0x{status:X8}.");
+    }
+
+    private void ReportRecovery(string name)
+    {
+        if (failures.Remove(name, out uint previous))
+            logs.WriteTrace(TraceLevel.Information, "Host metrics", "Windows performance counter recovered",
+                $"{name}; previous status was 0x{previous:X8}.");
     }
 
     private static void ReadMemory(out ulong? used, out ulong? total)

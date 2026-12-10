@@ -19,6 +19,7 @@ internal static class DashboardLogView
             <dl class="metrics">
               <div class="metric"><dt>Logs</dt><dd>{FormatBytes(usage.Logs)}</dd></div>
               <div class="metric"><dt>Configuration</dt><dd>{FormatBytes(usage.Configuration)}</dd></div>
+              <div class="metric"><dt>Statistics</dt><dd>{FormatBytes(usage.Statistics)}</dd></div>
               <div class="metric"><dt>Binaries</dt><dd>{FormatBytes(usage.Binaries)}</dd></div>
             </dl></section>
             """;
@@ -31,8 +32,21 @@ internal static class DashboardLogView
             DateTimeStyles.None, out DateOnly day) ? day : null;
         string dayValue = date?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? "";
         string error = logs.WriteError is { } message ? $"""<p class="notice error" role="alert">{Escape(message)}</p>""" : "";
+        TraceLevels levels = logs.TraceLevels;
         var body = new StringBuilder(DiskPanel(logs.DiskUsage));
         body.Append($"""
+            <section class="panel"><h2>Diagnostic detail</h2>
+            <p class="caption">Choose the minimum detail saved for each part of the resolver. Higher levels include more messages. Trace and Debug can create larger logs.</p>
+            <form class="toolbar" method="post" action="/dashboard/logs/diagnostics">
+            <label class="field">Default level{LevelSelect("default", levels.Default, false)}</label>
+            <label class="field">DNS resolver{LevelSelect("resolver", levels.Resolver, true)}</label>
+            <label class="field">Upstream servers{LevelSelect("upstream", levels.Upstream, true)}</label>
+            <label class="field">Filtering{LevelSelect("filtering", levels.Filtering, true)}</label>
+            <label class="field">Host metrics{LevelSelect("hostMetrics", levels.HostMetrics, true)}</label>
+            <label class="field">Administration{LevelSelect("admin", levels.Admin, true)}</label>
+            <label class="field">Storage{LevelSelect("storage", levels.Storage, true)}</label>
+            <button>Save diagnostic levels</button></form>
+            <p class="caption">{logs.DiagnosticDropped} diagnostic entries could not be queued since startup.</p>{error}</section>
             <section class="panel"><h2>DNS query logging</h2>
             <p class="caption">Writes in batches. {logs.Dropped} disk log entries missed since startup.</p>
             <form method="post" action="/dashboard/logs/query-logging">
@@ -51,7 +65,7 @@ internal static class DashboardLogView
             <form class="toolbar" method="get" action="/dashboard/logs">
             <label class="field">Log<select name="kind">
             <option value="audit"{(kind == "audit" ? " selected" : "")}>Configuration changes</option>
-            <option value="service"{(kind == "service" ? " selected" : "")}>Service errors</option>
+            <option value="service"{(kind == "service" ? " selected" : "")}>Service diagnostics</option>
             <option value="queries"{(kind == "queries" ? " selected" : "")}>DNS queries on disk</option></select></label>
             <label class="field">Show entries from this date<input type="date" name="date" value="{dayValue}" aria-describedby="log-date-help"></label>
             <button>Show entries</button></form>
@@ -99,11 +113,19 @@ internal static class DashboardLogView
 
     private static bool IsOnLocalDate(string line, DateOnly date)
     {
-        return TryTimestamp(line, out DateTimeOffset time) && DateOnly.FromDateTime(time.LocalDateTime) == date;
+        return (TryTimestamp(line, out DateTimeOffset time) || TryDiagnosticTimestamp(line, out time)) &&
+            DateOnly.FromDateTime(time.LocalDateTime) == date;
     }
 
     private static bool AppendRow(StringBuilder body, string kind, string line)
     {
+        if (kind == "service" && TryDiagnosticTimestamp(line, out DateTimeOffset diagnosticTime))
+        {
+            string sentence = line[(line.IndexOf(']') + 1)..].Trim();
+            AppendCells(body, diagnosticTime, "Service message", "Resolver", sentence, "-");
+            return true;
+        }
+
         if (!TryTimestamp(line, out DateTimeOffset time))
             return false;
         string[] fields = line.Split(" | ", StringSplitOptions.None);
@@ -114,6 +136,12 @@ internal static class DashboardLogView
             string detail = $"Client: {FieldValue(fields[4])}; Source: {FieldValue(fields[6])}; {FieldValue(fields[7])}";
             AppendCells(body, time, $"DNS query ({FieldValue(fields[2])})", FieldValue(fields[3]),
                 FieldValue(fields[5]), detail);
+            return true;
+        }
+
+        if (kind == "service" && fields.Length >= 5 && Enum.TryParse(fields[1], true, out TraceLevel level))
+        {
+            AppendCells(body, time, level.ToString(), FieldValue(fields[2]), FieldValue(fields[3]), FieldValue(fields[4]));
             return true;
         }
 
@@ -132,10 +160,28 @@ internal static class DashboardLogView
         return separator < 0 ? field : field[(separator + 2)..];
     }
 
+    private static string LevelSelect(string name, string? selected, bool allowInherit)
+    {
+        var options = new StringBuilder($"<select name=\"{name}\">");
+        if (allowInherit)
+            options.Append($"<option value=\"\"{(string.IsNullOrEmpty(selected) ? " selected" : "")}>Use default</option>");
+        foreach (TraceLevel level in Enum.GetValues<TraceLevel>())
+            options.Append($"<option value=\"{level}\"{(selected == level.ToString() ? " selected" : "")}>{level}</option>");
+        return options.Append("</select>").ToString();
+    }
+
     private static bool TryTimestamp(string line, out DateTimeOffset time)
     {
         time = default;
         int separator = line.IndexOf(" | ", StringComparison.Ordinal);
+        return separator > 0 && DateTimeOffset.TryParseExact(line[..separator], "yyyy-MM-dd HH:mm:ss.fff zzz",
+            CultureInfo.InvariantCulture, DateTimeStyles.None, out time);
+    }
+
+    private static bool TryDiagnosticTimestamp(string line, out DateTimeOffset time)
+    {
+        time = default;
+        int separator = line.IndexOf(" [", StringComparison.Ordinal);
         return separator > 0 && DateTimeOffset.TryParseExact(line[..separator], "yyyy-MM-dd HH:mm:ss.fff zzz",
             CultureInfo.InvariantCulture, DateTimeStyles.None, out time);
     }

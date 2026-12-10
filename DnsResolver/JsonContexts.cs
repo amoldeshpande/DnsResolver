@@ -22,6 +22,3 @@ internal partial class DiskJson : JsonSerializerContext;
 [JsonSerializable(typeof(string))]
 internal partial class AdminJson : JsonSerializerContext;
 
-[JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
-[JsonSerializable(typeof(DashboardStatistics.Snapshot))]
-internal partial class StatisticsJson : JsonSerializerContext;

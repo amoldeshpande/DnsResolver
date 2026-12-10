@@ -182,6 +182,41 @@ internal static class Dashboard
         return Document(title, body.ToString());
     }
 
+    public static string ClientActivityPage(string client, string? clientName,
+        DashboardStatistics.Breakdown activity, DateTime fromUtc, DateTime throughUtc)
+    {
+        string title = clientName is { Length: > 0 } name ? $"{name} ({client})" : client;
+        var body = new StringBuilder($"""
+            <div class="shell"><aside><p class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>DNS Filter</p><nav aria-label="Main navigation">
+            """);
+        foreach ((string path, string label) in Pages)
+            body.Append($"""<a href="/dashboard/{path}"{(path == "overview" ? " aria-current=\"page\"" : "")}>{label}</a>""");
+        body.Append($"""
+            </nav></aside><div class="content"><header class="top"><strong>DNS administration</strong>
+            <form method="post" action="/dashboard/sign-out"><button>Sign out</button></form>
+            </header><main><div class="page-heading"><h1>Client activity</h1></div>
+            <p class="caption">For {Escape(title)}. Counts cover hourly buckets in the last 24 hours and are saved every 30 seconds.</p>
+            <dl class="metrics" aria-label="Client DNS activity">
+              <div class="metric"><dt>Queries</dt><dd>{activity.Queries:N0}</dd></div>
+              <div class="metric"><dt>Blocked</dt><dd>{activity.Blocked:N0}</dd></div>
+              <div class="metric"><dt>Blocked share</dt><dd>{(activity.Queries == 0 ? 0 : (double)activity.Blocked / activity.Queries):P1}</dd></div>
+              <div class="metric"><dt>Time range</dt><dd>{fromUtc.ToLocalTime():MMM d, HH:mm} to {throughUtc.ToLocalTime():MMM d, HH:mm}</dd></div>
+            </dl>
+            <section class="panel"><div class="section-head"><h2>Domains queried</h2><a href="/dashboard/overview">Back to overview</a></div>
+            <div class="scroll"><table><thead><tr><th scope="col">Domain</th><th scope="col">Queries</th><th scope="col">Blocked</th><th scope="col">Blocked share</th></tr></thead><tbody>
+            """);
+        foreach (DashboardStatistics.Group group in activity.Groups)
+        {
+            string domain = group.Values[0];
+            double blockedShare = group.Queries == 0 ? 0 : (double)group.Blocked / group.Queries;
+            body.Append($"""<tr><td class="mono">{Escape(domain)}</td><td>{group.Queries:N0}</td><td>{group.Blocked:N0}</td><td>{blockedShare:P1}</td></tr>""");
+        }
+        if (activity.Groups.Length == 0)
+            body.Append("<tr><td colspan=\"4\">No queries were recorded for this client in this period.</td></tr>");
+        body.Append("</tbody></table></div></section></main></div></div>");
+        return Document("Client activity", body.ToString());
+    }
+
     private static string Document(string title, string body) => $"""
         <!doctype html><html lang="en"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -451,7 +486,7 @@ internal static class Dashboard
             <div class="metric"><dt>Queries</dt><dd>{activity.Total:N0}</dd></div>
             <div class="metric"><dt>Blocked</dt><dd>{activity.Blocked:N0}</dd></div>
             <div class="metric"><dt>Blocked share</dt><dd>{ratio:P1}</dd></div>
-            <div class="metric"><dt>Active clients</dt><dd>{activity.Clients.Length:N0}</dd></div></dl>
+            <div class="metric"><dt>Active clients</dt><dd>{activity.ActiveClients:N0}</dd></div></dl>
             <section class="panel activity-chart"><div class="section-head"><h2>DNS activity</h2>
             <span class="caption">Last 24 hours</span></div><div class="chart chart-24" role="group" aria-label="DNS queries per hour over the last 24 hours">
             """);
@@ -476,14 +511,17 @@ internal static class Dashboard
         return body.ToString();
     }
 
-    private static string RankedPanel(string title, DashboardStatistics.Count[] counts, string kind)
+    internal static string RankedPanel(string title, DashboardStatistics.Count[] counts, string kind)
     {
         long max = Math.Max(1, counts.Select(static item => item.Value).DefaultIfEmpty().Max());
         var rows = new StringBuilder();
         foreach (DashboardStatistics.Count item in counts.Take(kind is "clients" or "domains" ? 10 : int.MaxValue))
         {
             int share = (int)(100 * item.Value / max);
-            rows.Append($"""<li><span class="mono">{Escape(item.Name)}</span><strong>{item.Value:N0}</strong><i style="--share:{share}%"></i></li>""");
+            string label = kind == "clients"
+                ? $"""<a class="mono" href="/dashboard/client-activity?client={Escape(Uri.EscapeDataString(item.Name))}" aria-label="View domains queried by {Escape(item.Name)}">{Escape(item.Name)}</a>"""
+                : $"""<span class="mono">{Escape(item.Name)}</span>""";
+            rows.Append($"""<li>{label}<strong>{item.Value:N0}</strong><i style="--share:{share}%"></i></li>""");
         }
         if (counts.Length == 0)
             rows.Append("<li class=\"muted\">No queries in this period.</li>");
