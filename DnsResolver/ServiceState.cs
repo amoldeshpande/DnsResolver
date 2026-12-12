@@ -7,7 +7,8 @@ using System.Text.Json;
 
 internal sealed class ServiceState : IDisposable
 {
-    internal sealed record Edit(string Upstream, string[]? FallbackUpstreams, string CustomRules, ClientRegistration[]? Clients,
+    internal sealed record Edit(string Upstream, string[]? FallbackUpstreams, string CustomRules, string? LocalDomain,
+        ClientRegistration[]? Clients,
         ServicePolicy? GlobalServicePolicy, BlockingResponse.BlockingSettings? Blocking, string[]? SafeSearchProviders,
         bool DisableIpv6, bool NeverForwardPrivateReverseLookups);
     internal sealed record Data(Edit Settings, string? Salt, string? Password, LocalRewrites.Entry[]? Rewrites,
@@ -64,7 +65,7 @@ internal sealed class ServiceState : IDisposable
         listErrorPath = Path.Combine(directory, "filter-list-error.log");
         data = File.Exists(path)
             ? JsonSerializer.Deserialize(File.ReadAllText(path), DiskJson.Default.Data) ?? throw new IOException("Invalid state.json.")
-            : new Data(new Edit("1.1.1.1:53", [], "", [], null, BlockingResponse.DefaultSettings, null, false, false), null, null, null,
+            : new Data(new Edit("1.1.1.1:53", [], "", null, [], null, BlockingResponse.DefaultSettings, null, false, false), null, null, null,
                 [], [NewSafeBrowsingList()], 0, false, 14, 30, [], TraceLevels.Defaults);
         Directory.CreateDirectory(subscriptionDirectory);
         bool migrated = FilterLists.MigrateRules(data.Lists ?? [], subscriptionDirectory) |
@@ -91,7 +92,7 @@ internal sealed class ServiceState : IDisposable
             new BlockingResponse(data.Settings.Blocking!), TimeProvider.System, data.Settings.DisableIpv6,
             data.Settings.NeverForwardPrivateReverseLookups);
         Resolver.SetTraceLogs(logs);
-        Resolver.UpdateClientDnsRecords(new ClientDnsRecords(registrations, data.Rewrites ?? []));
+        Resolver.UpdateClientDnsRecords(new ClientDnsRecords(registrations, data.Rewrites ?? [], data.Settings.LocalDomain));
         if (data.Rewrites is { Length: > 0 } rewrites)
             Resolver.UpdateLocalRewrites(new LocalRewrites(rewrites));
         status = FilterStatus("Ready", filter);
@@ -229,6 +230,11 @@ internal sealed class ServiceState : IDisposable
             changes.Add($"IPv6 DNS answers {(after.DisableIpv6 ? "disabled" : "enabled")}");
         if (before.NeverForwardPrivateReverseLookups != after.NeverForwardPrivateReverseLookups)
             changes.Add($"Private reverse lookup forwarding {(after.NeverForwardPrivateReverseLookups ? "disabled" : "enabled")}");
+        string previousLocalDomain = before.LocalDomain ?? "";
+        string updatedLocalDomain = after.LocalDomain ?? "";
+        if (!string.Equals(previousLocalDomain, updatedLocalDomain, StringComparison.OrdinalIgnoreCase))
+            changes.Add($"Local DNS domain {(previousLocalDomain.Length == 0 ? "none" : previousLocalDomain)} -> " +
+                (updatedLocalDomain.Length == 0 ? "none" : updatedLocalDomain));
         if (before.CustomRules != after.CustomRules)
         {
             var oldRules = FilterLists.Lines(before.CustomRules).ToHashSet(StringComparer.Ordinal);
@@ -357,7 +363,7 @@ internal sealed class ServiceState : IDisposable
                 throw new ArgumentException("Use up to 1024 DNS rewrites.");
             LocalRewrites.Entry[] updated = entries.ToArray();
             var compiled = new LocalRewrites(updated);
-            var clientDns = new ClientDnsRecords(Settings.Clients ?? [], updated);
+            var clientDns = new ClientDnsRecords(Settings.Clients ?? [], updated, Settings.LocalDomain);
             Logs.Change(actor, "DNS rewrite", $"{RewriteText(change.Before)} -> {RewriteText(change.After)}", () =>
             {
                 Save(data with { Rewrites = updated });
@@ -462,10 +468,11 @@ internal sealed class ServiceState : IDisposable
         DnsUpstream[] upstreams = ParseUpstreams(edit, Resolver.Upstreams, true);
         if (edit.CustomRules.Length > 262144)
             throw new ArgumentException("Use up to 256 KiB of custom rules.");
-        edit = edit with { Clients = edit.Clients ?? Settings.Clients ?? [],
+        edit = edit with { LocalDomain = ClientDnsRecords.NormalizeLocalDomain(edit.LocalDomain),
+            Clients = edit.Clients ?? Settings.Clients ?? [],
             Blocking = edit.Blocking ?? Settings.Blocking ?? BlockingResponse.DefaultSettings };
         var clients = new NamedClients(edit.Clients, edit.GlobalServicePolicy, edit.SafeSearchProviders);
-        _ = new ClientDnsRecords(edit.Clients, data.Rewrites ?? []);
+        _ = new ClientDnsRecords(edit.Clients, data.Rewrites ?? [], edit.LocalDomain);
         return (edit, upstreams, clients, new BlockingResponse(edit.Blocking));
     }
 
@@ -474,7 +481,7 @@ internal sealed class ServiceState : IDisposable
         var (edit, upstreams, clients, blocking) = prepared;
         Volatile.Write(ref status, status with { Message = "Updating" });
         DomainFilter compiled = Compile(edit.CustomRules, data.Lists ?? [], data.SafeBrowsingLists ?? [], subscriptionDirectory, clients);
-        var clientDns = new ClientDnsRecords(edit.Clients ?? [], data.Rewrites ?? []);
+        var clientDns = new ClientDnsRecords(edit.Clients ?? [], data.Rewrites ?? [], edit.LocalDomain);
         lock (gate)
         {
             Logs.Change(actor, "Resolver settings", DescribeChanges(data.Settings, edit), () =>

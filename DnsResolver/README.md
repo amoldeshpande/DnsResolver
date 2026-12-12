@@ -201,7 +201,7 @@ In the dashboard, choose **Add client**, enter a name and one or more comma-sepa
 ||tracker.example^$client=127.0.0.0/24|~'Living Room TV'
 ```
 
-An exact address takes priority over a range. Among overlapping ranges, the narrowest match wins. Names in rules are case-sensitive. When renaming a client, update any custom or subscribed rules that refer to the old name. Registration is used for filtering and log display. Local DNS records, device discovery, and MAC identifiers are outside this slice.
+An exact address takes priority over a range. Among overlapping ranges, the narrowest match wins. Names in rules are case-sensitive. When renaming a client, update any custom or subscribed rules that refer to the old name. Registration is used for filtering and log display. Optional client DNS hostnames create local A and AAAA answers. Set **Local DNS domain** in Settings to also match the suffix clients append, such as `homehub.localdomain` for hostname `homehub` and domain `localdomain`.
 
 ### Client tags
 

@@ -6,11 +6,13 @@ internal sealed class ClientDnsRecords
 {
     private static ReadOnlySpan<byte> QuestionOwner => [0xc0, 12];
     private readonly Dictionary<string, IPAddress[]> records = new(StringComparer.OrdinalIgnoreCase);
+    private readonly string localDomain;
 
-    public static ClientDnsRecords Empty { get; } = new([], []);
+    public static ClientDnsRecords Empty { get; } = new([], [], "");
 
-    public ClientDnsRecords(ClientRegistration[] clients, LocalRewrites.Entry[] rewrites)
+    public ClientDnsRecords(ClientRegistration[] clients, LocalRewrites.Entry[] rewrites, string? localDomain)
     {
+        this.localDomain = NormalizeLocalDomain(localDomain);
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var rewriteNames = rewrites.Select(static entry => entry.Hostname).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (ClientRegistration client in clients)
@@ -20,7 +22,8 @@ internal sealed class ClientDnsRecords
             string hostname = client.DnsHostname.Trim().ToLowerInvariant();
             if (!IsHostname(hostname))
                 throw new ArgumentException("Use a single DNS hostname label with letters, numbers, or interior hyphens.");
-            if (!names.Add(hostname) || rewriteNames.Contains(hostname))
+            string fullHostname = this.localDomain.Length == 0 ? hostname : $"{hostname}.{this.localDomain}";
+            if (!names.Add(hostname) || rewriteNames.Contains(hostname) || rewriteNames.Contains(fullHostname))
                 throw new ArgumentException($"The DNS hostname {hostname} is already used by a client or DNS rewrite.");
 
             var addresses = new List<IPAddress>();
@@ -42,15 +45,39 @@ internal sealed class ClientDnsRecords
     public string DescribeResolution(ReadOnlySpan<char> hostname, ushort type)
     {
         TryGetRecord(hostname, out IPAddress[] addresses);
+        int configuredLength = ConfiguredHostnameLength(hostname);
+        ReadOnlySpan<char> configuredName = hostname[..configuredLength];
         string configured = addresses.Length == 0 ? "none" : string.Join(", ", addresses);
         if (type is not (1 or 28))
-            return $"Matched configured hostname '{hostname}'. Configured addresses: {configured}; " +
+            return $"Matched configured hostname '{configuredName}'. Configured addresses: {configured}; " +
                 "this record type returns no address records.";
 
         AddressFamily family = type == 1 ? AddressFamily.InterNetwork : AddressFamily.InterNetworkV6;
         string returned = string.Join(", ", addresses.Where(address => address.AddressFamily == family));
-        return $"Matched configured hostname '{hostname}'. Configured addresses: {configured}; " +
+        return $"Matched configured hostname '{configuredName}'. Configured addresses: {configured}; " +
             $"addresses returned: {(returned.Length == 0 ? "none" : returned)}.";
+    }
+
+    public static string NormalizeLocalDomain(string? value)
+    {
+        string domain = value?.Trim() ?? "";
+        if (domain.EndsWith('.'))
+            domain = domain[..^1];
+        if (domain.Length == 0)
+            return "";
+
+        int labelStart = 0;
+        for (int index = 0; index <= domain.Length; index++)
+        {
+            if (index != domain.Length && domain[index] != '.')
+                continue;
+            if (!IsHostname(domain.AsSpan(labelStart, index - labelStart)))
+                throw new ArgumentException("Enter a local DNS domain using letters, numbers, hyphens, and dots.");
+            labelStart = index + 1;
+        }
+        if (!DomainFilter.IsDomain(domain))
+            throw new ArgumentException("Enter a valid local DNS domain, such as home.arpa.");
+        return domain.ToLowerInvariant();
     }
 
     public int Write(ReadOnlySpan<byte> query, Span<byte> response, int end, ReadOnlySpan<char> hostname,
@@ -86,8 +113,23 @@ internal sealed class ClientDnsRecords
         var lookup = records.GetAlternateLookup<ReadOnlySpan<char>>();
         if (lookup.TryGetValue(hostname, out addresses!))
             return true;
+        int configuredLength = ConfiguredHostnameLength(hostname);
+        if (configuredLength != hostname.Length &&
+            lookup.TryGetValue(hostname[..configuredLength], out addresses!))
+            return true;
         addresses = [];
         return false;
+    }
+
+    private int ConfiguredHostnameLength(ReadOnlySpan<char> hostname)
+    {
+        if (localDomain.Length == 0 || hostname.Length <= localDomain.Length + 1)
+            return hostname.Length;
+        int suffixStart = hostname.Length - localDomain.Length;
+        return hostname[suffixStart - 1] == '.' &&
+            hostname[suffixStart..].Equals(localDomain, StringComparison.OrdinalIgnoreCase)
+            ? suffixStart - 1
+            : hostname.Length;
     }
 
     private static bool IsHostname(ReadOnlySpan<char> name)

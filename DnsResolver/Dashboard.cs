@@ -724,7 +724,7 @@ internal static class Dashboard
                 {Field("Client name", "name", selected?.Name, "text", "required")}
                 {Field("IP addresses or CIDR ranges, separated by commas", "addresses", string.Join(", ", selected?.Addresses ?? []), "text", "required")}
                 {Field("DNS hostname (optional)", "dns-hostname", selected?.DnsHostname, "text", "maxlength=\"63\" autocapitalize=\"none\" spellcheck=\"false\"")}
-                <p class="caption">Creates a local short DNS name for these addresses. Other devices can find it if they send DNS requests to this resolver. Use exact IP addresses, not a CIDR range. Some Windows devices append their DNS search suffix to short names; add a final dot when looking up the exact name, for example <code>homehub.</code>. Enter the hostname here without the dot.</p>
+                <p class="caption">Creates a local short DNS name for these addresses. Other devices can find it if they send DNS requests to this resolver. Use exact IP addresses, not a CIDR range. To also answer names with your clients' DNS suffix, set that suffix under Settings &gt; Local DNS domain. If no domain is set, add a final dot when looking up the exact name, for example <code>homehub.</code>.</p>
                 <details><summary>Tags</summary>{Choices("tag", ClientTags.Supported, selected?.Tags ?? [])}</details>
                 <label class="field">DNS filter rules<select name="rules-mode">{Options([("inherit", "Use network settings"), ("bypass", "Bypass rules and rewrites")], selected?.BypassFilterRules == true ? "bypass" : "inherit")}</select></label>
                 <label class="field">Safe Search<select name="safe-mode">{Options([("inherit", "Use network settings"), ("custom", "Use providers selected below")], selected?.SafeSearchProviders is null ? "inherit" : "custom")}</select></label>
@@ -770,6 +770,8 @@ internal static class Dashboard
             <div class="settings-grid"><section class="panel settings-card" id="dns-settings"><h2>DNS resolver</h2>
             {Field("Primary DNS upstream", "upstream", edit.Upstream, "text", "required")}
             <p class="caption">Use an IP address for plain DNS, such as 1.1.1.1. Port 53 is used unless you add :port. For DNS-over-TLS, use tls://server-name; it uses port 853 unless you specify another port. The name is resolved when saved, and the certificate is checked against it on connection.</p>
+            {Field("Local DNS domain (optional)", "localDomain", edit.LocalDomain, "text", "autocapitalize=\"none\" spellcheck=\"false\" placeholder=\"localdomain\"")}
+            <p class="caption">When set, a named-client hostname such as <code>homehub</code> also answers for <code>homehub.localdomain</code> if the domain is <code>localdomain</code>. Enter the domain suffix used by your clients, without a leading dot. Leave blank to match only the exact hostname.</p>
             <label class="field">Fallback DNS upstreams, one per line
               <textarea name="fallbackUpstreams" rows="3">{Escape(string.Join(Environment.NewLine, edit.FallbackUpstreams ?? []))}</textarea>
               <small>Use the same formats as the primary upstream. Fallbacks are tried in the order listed.</small></label>
