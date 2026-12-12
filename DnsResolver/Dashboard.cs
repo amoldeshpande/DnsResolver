@@ -88,8 +88,12 @@ internal static class Dashboard
         body.Append("</main></div></div>");
         if (page is "overview" or "queries")
             body.Append("""
-                <form id="query-context-menu" class="query-context-menu" method="post" action="/dashboard/queries/allow" role="menu" hidden>
-                  <input type="hidden" name="domain"><button role="menuitem" type="submit">Allow this domain and its subdomains</button>
+                <form id="query-context-menu" class="query-context-menu" method="post" action="/dashboard/queries/rule" role="menu" hidden>
+                  <input type="hidden" name="domain"><input type="hidden" name="client"><input type="hidden" name="clientName"><input type="hidden" name="effect">
+                  <button role="menuitem" type="submit" name="scope" value="global" data-rule-scope="global"></button>
+                  <button role="menuitem" type="submit" name="scope" value="client" data-rule-scope="client"></button>
+                  <p class="caption" data-rule-unavailable tabindex="-1" hidden></p>
+                  <p class="caption" data-client-rule-unavailable hidden></p>
                 </form>
                 """);
         if (page is "overview" or "queries")
@@ -101,7 +105,13 @@ internal static class Dashboard
                   const refreshStatus = document.getElementById('refresh-status');
                   const contextMenu = document.getElementById('query-context-menu');
                   const domainInput = contextMenu.querySelector('[name="domain"]');
-                  const allowButton = contextMenu.querySelector('button');
+                  const clientInput = contextMenu.querySelector('[name="client"]');
+                  const clientNameInput = contextMenu.querySelector('[name="clientName"]');
+                  const effectInput = contextMenu.querySelector('[name="effect"]');
+                  const globalButton = contextMenu.querySelector('[data-rule-scope="global"]');
+                  const clientButton = contextMenu.querySelector('[data-rule-scope="client"]');
+                  const unavailable = contextMenu.querySelector('[data-rule-unavailable]');
+                  const clientUnavailable = contextMenu.querySelector('[data-client-rule-unavailable]');
                   const refreshIntervalSeconds = 60;
                   let secondsRemaining = refreshIntervalSeconds;
                   let refreshing = false;
@@ -121,12 +131,28 @@ internal static class Dashboard
                   function showContextMenu(domain, x, y) {
                     contextTarget = domain;
                     domainInput.value = domain.dataset.queryDomain;
-                    allowButton.textContent = `Allow ${domain.dataset.queryDomain} and its subdomains`;
+                    clientInput.value = domain.dataset.queryClient;
+                    clientNameInput.value = domain.dataset.queryClientName;
+                    const blocked = domain.dataset.queryDecision.startsWith('Blocked');
+                    const effect = blocked ? 'allow' : 'block';
+                    const action = blocked ? 'Allow' : 'Block';
+                    const decision = domain.dataset.queryDecision;
+                    const canFilter = !['Rewritten', 'Named client', 'IPv6 disabled', 'Private reverse lookup', 'Invalid'].includes(decision);
+                    const bypassesRules = domain.dataset.queryClientBypassesRules === 'true';
+                    effectInput.value = effect;
+                    globalButton.textContent = `${action} ${domain.dataset.queryDomain} and its subdomains (global rule)`;
+                    clientButton.textContent = `${action} ${domain.dataset.queryDomain} and its subdomains for ${domain.dataset.queryClientLabel}`;
+                    globalButton.hidden = !canFilter;
+                    clientButton.hidden = !canFilter || bypassesRules;
+                    unavailable.hidden = canFilter;
+                    clientUnavailable.hidden = !canFilter || !bypassesRules;
+                    unavailable.textContent = `This query was ${decision.toLowerCase()}; filtering rules cannot change that answer.`;
+                    clientUnavailable.textContent = 'This named client bypasses DNS filtering rules, so a client-specific rule would not affect it.';
                     contextMenu.hidden = false;
                     const bounds = contextMenu.getBoundingClientRect();
                     contextMenu.style.left = `${Math.max(8, Math.min(x, innerWidth - bounds.width - 8))}px`;
                     contextMenu.style.top = `${Math.max(8, Math.min(y, innerHeight - bounds.height - 8))}px`;
-                    allowButton.focus();
+                    (canFilter ? globalButton : unavailable).focus();
                   }
 
                   async function refresh(force) {
@@ -325,7 +351,7 @@ internal static class Dashboard
         body.Append("""<section class="panel query-table"><div class="section-head">""");
         body.Append(page == "overview"
             ? """<h2>Recent queries</h2><a href="/dashboard/queries">Open query log &rarr;</a>"""
-            : $"""<h2>Recent queries</h2><span class="caption">Times are local &middot; {shown.Length:N0} matches in the recent in-memory window &middot; {recent.Dropped} dropped. Right-click a domain to allow it and its subdomains.</span>""");
+            : $"""<h2>Recent queries</h2><span class="caption">Times are local &middot; {shown.Length:N0} matches in the recent in-memory window &middot; {recent.Dropped} dropped. Right-click a domain to add a matching block or allow rule globally or for that client.</span>""");
         body.Append($"""
             </div><div class="scroll"><table><thead><tr>
             <th scope="col">Time</th>{(page == "queries" ? "<th scope=\"col\">Type</th>" : "")}
@@ -341,7 +367,8 @@ internal static class Dashboard
             string source = query.DashboardCheck ? """ <span class="tag">Dashboard check</span>""" : "";
             string type = page == "queries" ? $"<td>{Escape(TypeName(query.Type))}</td>" : "";
             string answerSource = page == "queries" ? $"<td>{Escape(SourceLabel(query))}</td>" : "";
-            body.Append($"""<tr class="{(IsBlocked(query) ? "blocked-row" : "allowed-row")}"><td>{Time(query.Time)}</td>{type}<td><button type="button" class="query-domain-action mono" data-query-domain="{Escape(query.Domain)}" title="Right-click or select for domain actions">{Escape(query.Domain)}</button>{source}</td><td>{Escape(Client(query))}</td><td class="details-cell">{decision}</td>{answerSource}</tr>""");
+            bool clientBypassesRules = (state.Settings.Clients ?? []).FirstOrDefault(client => client.Name == query.ClientName)?.BypassFilterRules == true;
+            body.Append($"""<tr class="{(IsBlocked(query) ? "blocked-row" : "allowed-row")}"><td>{Time(query.Time)}</td>{type}<td><button type="button" class="query-domain-action mono" data-query-domain="{Escape(query.Domain)}" data-query-client="{Escape(query.Client)}" data-query-client-name="{Escape(query.ClientName ?? "")}" data-query-client-label="{Escape(Client(query))}" data-query-client-bypasses-rules="{clientBypassesRules.ToString().ToLowerInvariant()}" data-query-decision="{Escape(query.Decision)}" title="Right-click or select for domain actions">{Escape(query.Domain)}</button>{source}</td><td>{Escape(Client(query))}</td><td class="details-cell">{decision}</td>{answerSource}</tr>""");
         }
         if (entries.Length == 0)
             body.Append($"""<tr><td colspan="{(page == "queries" ? 6 : 4)}" class="muted">No queries recorded yet.</td></tr>""");
@@ -780,10 +807,10 @@ internal static class Dashboard
             <div class="form-grid">{Field("Custom IPv4 address", "ipv4", blocking.Ipv4, "text", "")}
                 {Field("Custom IPv6 address", "ipv6", blocking.Ipv6, "text", "")}</div>
             {Field("Blocked response, rewrite, and local DNS record TTL (seconds)", "ttl", blocking.Ttl.ToString(), "number", """min="0" max="4294967295" required""")}
-            <label class="field"><span><input type="checkbox" name="disableIpv6" value="true"{(edit.DisableIpv6 ? " checked" : "")}>
-            Disable IPv6 DNS answers</span><small>AAAA queries return no addresses. IPv6 hints are removed from HTTPS and SVCB answers.</small></label>
-            <label class="field"><span><input type="checkbox" name="neverForwardPrivateReverseLookups" value="true"{(edit.NeverForwardPrivateReverseLookups ? " checked" : "")}>
-            Never forward reverse lookups for private IP ranges</span><small>PTR lookups under private IPv4 ranges and IPv6 unique-local addresses return NXDOMAIN locally.</small></label>
+            <label class="field check-field"><input type="checkbox" name="disableIpv6" value="true"{(edit.DisableIpv6 ? " checked" : "")}>
+              <span><strong>Disable IPv6 DNS answers</strong><small>AAAA queries return no IPv6 addresses. IPv6 hints are removed from HTTPS and SVCB answers.</small></span></label>
+            <label class="field check-field"><input type="checkbox" name="neverForwardPrivateReverseLookups" value="true"{(edit.NeverForwardPrivateReverseLookups ? " checked" : "")}>
+              <span><strong>Never forward reverse lookups for private IP ranges</strong><small>PTR lookups for private IPv4 and IPv6 unique-local addresses return NXDOMAIN locally.</small></span></label>
             </section>
             <section class="panel settings-card" id="network-settings"><h2>Network defaults</h2>
             {ServiceEditor(edit.GlobalServicePolicy)}
