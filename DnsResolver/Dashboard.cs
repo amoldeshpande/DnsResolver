@@ -19,12 +19,24 @@ internal static class Dashboard
     public static bool HasPage(string page) => Pages.Any(item => item.Path == page);
     public static string Escape(string? value) => HtmlEncoder.Default.Encode(value ?? "");
 
+    private static string PageDescription(string page) => page switch
+    {
+        "overview" => "See the resolver's current activity, check how a domain is answered, and review recent DNS requests.",
+        "queries" => "Search recent DNS requests and see whether each was answered, blocked, rewritten, or served from cache. This short history is separate from query files saved on the Logs page.",
+        "filtering" => "Manage downloaded block and allow lists, local DNS rewrites, and rules you enter yourself.",
+        "clients" => "Clients are devices sending DNS requests. A named client assigns a readable label to one or more IP addresses or ranges. The label appears in query history and can target custom filter rules. An optional DNS hostname creates a local A or AAAA record. Settings can inherit network defaults or be customized.",
+        "logs" => "Choose what the resolver saves, how long it keeps it, and view its log files. DNS query files contain individual requests; dashboard statistics are hourly totals.",
+        "settings" => "Set the upstream DNS servers and default resolver behavior. Network defaults apply unless a named client has its own setting.",
+        _ => ""
+    };
+
     public static string Login(bool setup, string? error)
     {
         string code = setup ? Field("Setup code from the Windows host", "code", "", "text", "required") : "";
         string title = setup ? "Set up administrator" : "Sign in";
         return Document(title, $"""
             <main class="auth"><h1>DNS Filter</h1><section class="panel"><h2>{title}</h2>
+            <p class="page-description">{(setup ? "Create the administrator password used to sign in to this dashboard." : "Sign in to view DNS activity and manage the resolver.")}</p>
             {Notice(error, true)}
             <form method="post" action="/dashboard/sign-in">
             {code}<label class="field">Admin password<input name="password" type="password" required minlength="12" maxlength="256"
@@ -49,7 +61,7 @@ internal static class Dashboard
               <form method="post" action="/dashboard/sign-out"><button>Sign out</button></form>
             </header><main><div class="page-heading"><h1>{title}</h1>
             {(page is "overview" or "queries" ? """<div class="refresh-tools"><span id="refresh-status"></span><button type="button" id="refresh-now">Refresh now (auto-refresh in 1 minute)</button></div>""" : "")}
-            </div>{Notice(notice, failed)}
+            </div><p class="page-description">{PageDescription(page)}</p>{Notice(notice, failed)}
             """);
         switch (page)
         {
@@ -195,7 +207,7 @@ internal static class Dashboard
             </nav></aside><div class="content"><header class="top"><strong>DNS administration</strong>
             <form method="post" action="/dashboard/sign-out"><button>Sign out</button></form>
             </header><main><div class="page-heading"><h1>Client activity</h1></div>
-            <p class="caption">For {Escape(title)}. Counts cover hourly buckets in the last 24 hours and are saved every 30 seconds.</p>
+            <p class="page-description">DNS requests grouped for {Escape(title)}. Counts cover the last 24 hours and are saved in hourly totals every 30 seconds.</p>
             <dl class="metrics" aria-label="Client DNS activity">
               <div class="metric"><dt>Queries</dt><dd>{activity.Queries:N0}</dd></div>
               <div class="metric"><dt>Blocked</dt><dd>{activity.Blocked:N0}</dd></div>
@@ -257,10 +269,13 @@ internal static class Dashboard
             0 => "NOERROR", 1 => "FORMERR", 2 => "SERVFAIL", 3 => "NXDOMAIN", 4 => "NOTIMP", 5 => "REFUSED",
             _ => result.ResponseCode.ToString()
         };
+        string addresses = result.AddressAnswers.Length == 0 ? "" :
+            $"<br>Returned address(es): {Escape(string.Join(", ", result.AddressAnswers))}";
         return $"""
             <div class="details-box section-note"><strong>{Escape(result.Query.Decision)} &middot; {code}
-            &middot; {result.Answers} answer(s)</strong><br>{Escape(result.Query.Domain)} &middot; {Escape(Client(result.Query))}
-            {Reason(result.Query.Reason)}</div>
+            &middot; {result.Answers} answer(s)</strong><br>Queried name: {Escape(result.Query.Domain)}
+            <br>Requested by: {Escape(Client(result.Query))}
+            {Reason(result.Query.Reason)}{addresses}</div>
             """;
     }
 
@@ -585,6 +600,7 @@ internal static class Dashboard
         body.Append("</tbody></table></div></section>");
         body.Append($"""
             <section class="panel filter-section" id="filter-lists"><div class="section-head"><h2>Filter lists</h2><a href="/dashboard/filtering/log">View refresh log</a></div>
+            <p class="caption">Blocklists stop matching domains; allowlists let matching domains through ordinary block rules. The resolver downloads these rules and applies them locally.</p>
             {Notice(state.ListsBusy ? "Updating filter lists. Reload this page to see the result." : state.ListError, state.ListError is not null)}
             <form class="toolbar" method="post" action="/dashboard/filtering/list">
               {Hidden("operation", "add")}{Field("HTTPS list URL", "url", "", "url", "required")}
@@ -621,6 +637,7 @@ internal static class Dashboard
               <p class="caption">This interval applies to Safe Browsing and the other filter subscriptions.</p>
               <button>Save interval</button></form></section>
             <section class="panel filter-section" id="rewrites"><h2>DNS rewrites</h2>
+            <p class="caption">Give a name a specific DNS answer, such as an address for a device on your home network.</p>
             <details class="section-note"><summary>Add rewrite</summary>{RewriteForm(null)}</details>
             <div class="scroll section-note"><table><thead><tr><th scope="col">Hostname</th><th scope="col">Destination</th>
             <th scope="col">Actions</th></tr></thead><tbody>
@@ -635,6 +652,7 @@ internal static class Dashboard
         body.Append($"""
             </tbody></table></div></section>
             <section class="panel filter-section" id="custom-rules"><h2>Custom rules</h2>{ConfigStatus(state.UpdateStatus)}
+            <p class="caption">Rules you enter directly for blocking, allowing, filtering by client, or rewriting DNS answers.</p>
             <details class="rule-help section-note"><summary>Rule syntax help and examples</summary>
               <p class="caption">Add one rule per line. Blank lines and lines beginning with ! or # are ignored.</p>
               <div class="scroll section-note"><table><thead><tr><th scope="col">Rule type</th><th scope="col">Example</th><th scope="col">What it does</th></tr></thead><tbody>
@@ -676,7 +694,9 @@ internal static class Dashboard
 
     public static string Log(string text) => Document("Filter list refresh log", $"""
         <main class="content"><p><a href="/dashboard/filtering">&larr; Filtering</a></p>
-        <h1>Latest filter list refresh failure</h1><section class="panel">
+        <h1>Latest filter list refresh failure</h1>
+        <p class="page-description">Details from the latest failed filter list download. The resolver keeps using the last successfully downloaded rules when available.</p>
+        <section class="panel">
         <pre>{Escape(text.Length == 0 ? "No refresh failures recorded." : text)}</pre></section></main>
         """);
 
@@ -703,6 +723,8 @@ internal static class Dashboard
                 {Hidden("previous-name", selected?.Name ?? "")}
                 {Field("Client name", "name", selected?.Name, "text", "required")}
                 {Field("IP addresses or CIDR ranges, separated by commas", "addresses", string.Join(", ", selected?.Addresses ?? []), "text", "required")}
+                {Field("DNS hostname (optional)", "dns-hostname", selected?.DnsHostname, "text", "maxlength=\"63\" autocapitalize=\"none\" spellcheck=\"false\"")}
+                <p class="caption">Creates a local short DNS name for these addresses. Other devices can find it if they send DNS requests to this resolver. Use exact IP addresses, not a CIDR range. Some Windows devices append their DNS search suffix to short names; add a final dot when looking up the exact name, for example <code>homehub.</code>. Enter the hostname here without the dot.</p>
                 <details><summary>Tags</summary>{Choices("tag", ClientTags.Supported, selected?.Tags ?? [])}</details>
                 <label class="field">DNS filter rules<select name="rules-mode">{Options([("inherit", "Use network settings"), ("bypass", "Bypass rules and rewrites")], selected?.BypassFilterRules == true ? "bypass" : "inherit")}</select></label>
                 <label class="field">Safe Search<select name="safe-mode">{Options([("inherit", "Use network settings"), ("custom", "Use providers selected below")], selected?.SafeSearchProviders is null ? "inherit" : "custom")}</select></label>
@@ -717,19 +739,21 @@ internal static class Dashboard
 
         var output = new StringBuilder("""
             <section class="panel"><div class="section-head"><h2>Named clients</h2><a class="button primary" href="/dashboard/clients?edit=">Add client</a></div>
+            <p class="caption">'Use network settings' inherits global behavior. Custom options apply only to the associated addresses. A DNS hostname creates a local A or AAAA record for those exact IPs.</p>
             <div class="scroll"><table><thead><tr><th scope="col">Client</th><th scope="col">IP or CIDR</th>
-            <th scope="col">DNS filter rules</th><th scope="col">Service blocking</th><th scope="col">Safe Search</th><th scope="col">Actions</th></tr></thead><tbody>
+            <th scope="col">DNS hostname</th><th scope="col">DNS filter rules</th><th scope="col">Service blocking</th><th scope="col">Safe Search</th><th scope="col">Actions</th></tr></thead><tbody>
             """);
         foreach (ClientRegistration client in clients)
             output.Append($"""
                 <tr><td>{Escape(client.Name)}</td><td class="mono">{Escape(string.Join(", ", client.Addresses))}</td>
+                <td class="mono">{Escape(client.DnsHostname ?? "-")}</td>
                 <td>{(client.BypassFilterRules ? "Bypass" : "Network settings")}</td>
                 <td>{(client.UseGlobalServices ? "Network settings" : client.ServicePolicy is null ? "Off" : "Custom")}</td>
                 <td>{(client.SafeSearchProviders is null ? "Network settings" : client.SafeSearchProviders.Length == 0 ? "Off" : Escape(string.Join(", ", client.SafeSearchProviders)))}</td>
                 <td><a href="/dashboard/clients?edit={Escape(Uri.EscapeDataString(client.Name))}">Edit</a></td></tr>
                 """);
         if (clients.Length == 0)
-            output.Append("""<tr><td colspan="6" class="muted">No named clients configured.</td></tr>""");
+            output.Append("""<tr><td colspan="7" class="muted">No named clients configured.</td></tr>""");
         output.Append("</tbody></table></div></section>");
         return output.ToString();
     }
@@ -753,7 +777,7 @@ internal static class Dashboard
                 ("null_ip", "Zero IP address"), ("custom_ip", "Custom IP address"), ("default", "Use hosts-file addresses")], blocking.Mode)}</select></label>
             <div class="form-grid">{Field("Custom IPv4 address", "ipv4", blocking.Ipv4, "text", "")}
                 {Field("Custom IPv6 address", "ipv6", blocking.Ipv6, "text", "")}</div>
-            {Field("Blocked response and rewrite TTL (seconds)", "ttl", blocking.Ttl.ToString(), "number", """min="0" max="4294967295" required""")}
+            {Field("Blocked response, rewrite, and local DNS record TTL (seconds)", "ttl", blocking.Ttl.ToString(), "number", """min="0" max="4294967295" required""")}
             <label class="field"><span><input type="checkbox" name="disableIpv6" value="true"{(edit.DisableIpv6 ? " checked" : "")}>
             Disable IPv6 DNS answers</span><small>AAAA queries return no addresses. IPv6 hints are removed from HTTPS and SVCB answers.</small></label>
             <label class="field"><span><input type="checkbox" name="neverForwardPrivateReverseLookups" value="true"{(edit.NeverForwardPrivateReverseLookups ? " checked" : "")}>

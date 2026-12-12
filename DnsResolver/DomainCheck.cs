@@ -4,7 +4,7 @@ using System.Net;
 internal static class DomainCheck
 {
     internal sealed record Request(string Domain, string? Client, ushort Type);
-    internal sealed record Result(RecentQueries.Query Query, int ResponseCode, int Answers);
+    internal sealed record Result(RecentQueries.Query Query, int ResponseCode, int Answers, string[] AddressAnswers);
 
     public static Result Run(Resolver resolver, Request request, IPAddress remote, RecentQueries recent)
     {
@@ -46,7 +46,33 @@ internal static class DomainCheck
         {
             RecentQueries.Query entry = capture.Read()[0] with { DashboardCheck = true };
             recent.AddDashboardCheck(entry);
-            return new Result(entry, packet[3] & 15, DnsPacket.U16(packet[6..]));
+            return new Result(entry, packet[3] & 15, DnsPacket.U16(packet[6..]), ReadAddressAnswers(packet));
         }
+    }
+
+    private static string[] ReadAddressAnswers(ReadOnlySpan<byte> packet)
+    {
+        Span<char> name = stackalloc char[254];
+        if (!DnsPacket.ReadQuestion(packet, name, out _, out int offset))
+            return [];
+
+        var addresses = new List<string>();
+        int answerCount = DnsPacket.U16(packet[6..]);
+        for (int index = 0; index < answerCount; index++)
+        {
+            if (!DnsPacket.SkipName(packet, ref offset) || offset + 10 > packet.Length)
+                break;
+
+            ushort type = DnsPacket.U16(packet[offset..]);
+            ushort recordClass = DnsPacket.U16(packet[(offset + 2)..]);
+            int dataLength = DnsPacket.U16(packet[(offset + 8)..]);
+            int dataOffset = offset + 10;
+            if (dataLength > packet.Length - dataOffset)
+                break;
+            if (recordClass == 1 && (type == 1 && dataLength == 4 || type == 28 && dataLength == 16))
+                addresses.Add(new IPAddress(packet.Slice(dataOffset, dataLength)).ToString());
+            offset = dataOffset + dataLength;
+        }
+        return addresses.ToArray();
     }
 }

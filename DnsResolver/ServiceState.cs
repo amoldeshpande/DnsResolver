@@ -90,6 +90,8 @@ internal sealed class ServiceState : IDisposable
         Resolver = new Resolver(filter, ParseUpstreams(data.Settings, [], false),
             new BlockingResponse(data.Settings.Blocking!), TimeProvider.System, data.Settings.DisableIpv6,
             data.Settings.NeverForwardPrivateReverseLookups);
+        Resolver.SetTraceLogs(logs);
+        Resolver.UpdateClientDnsRecords(new ClientDnsRecords(registrations, data.Rewrites ?? []));
         if (data.Rewrites is { Length: > 0 } rewrites)
             Resolver.UpdateLocalRewrites(new LocalRewrites(rewrites));
         status = FilterStatus("Ready", filter);
@@ -249,6 +251,7 @@ internal sealed class ServiceState : IDisposable
                 old.BypassFilterRules != client.BypassFilterRules ||
                 (old.SafeSearchProviders is null) != (client.SafeSearchProviders is null) ||
                 !(old.SafeSearchProviders ?? []).SequenceEqual(client.SafeSearchProviders ?? []) ||
+                old.DnsHostname != client.DnsHostname ||
                 !SamePolicy(old.ServicePolicy, client.ServicePolicy))
                 changes.Add($"Client {client.Name}: {ClientText(old)} -> {ClientText(client)}");
         }
@@ -268,7 +271,7 @@ internal sealed class ServiceState : IDisposable
             $"{(DayOfWeek)pause.Day} {pause.Start / 60:00}:{pause.Start % 60:00}-{pause.End / 60:00}:{pause.End % 60:00}")) + ")";
 
     private static string ClientText(ClientRegistration client) =>
-        $"addresses {string.Join(", ", client.Addresses)}; tags {string.Join(", ", client.Tags ?? [])}; " +
+        $"addresses {string.Join(", ", client.Addresses)}; DNS hostname {client.DnsHostname ?? "none"}; tags {string.Join(", ", client.Tags ?? [])}; " +
         $"rules {(client.BypassFilterRules ? "bypassed" : "inherited")}; " +
         $"services {(client.UseGlobalServices ? "inherited" : PolicyText(client.ServicePolicy))}; " +
         $"Safe Search {(client.SafeSearchProviders is null ? "inherited" : string.Join(", ", client.SafeSearchProviders))}";
@@ -354,10 +357,12 @@ internal sealed class ServiceState : IDisposable
                 throw new ArgumentException("Use up to 1024 DNS rewrites.");
             LocalRewrites.Entry[] updated = entries.ToArray();
             var compiled = new LocalRewrites(updated);
+            var clientDns = new ClientDnsRecords(Settings.Clients ?? [], updated);
             Logs.Change(actor, "DNS rewrite", $"{RewriteText(change.Before)} -> {RewriteText(change.After)}", () =>
             {
                 Save(data with { Rewrites = updated });
                 Resolver.UpdateLocalRewrites(compiled);
+                Resolver.UpdateClientDnsRecords(clientDns);
             });
             return true;
         }
@@ -460,6 +465,7 @@ internal sealed class ServiceState : IDisposable
         edit = edit with { Clients = edit.Clients ?? Settings.Clients ?? [],
             Blocking = edit.Blocking ?? Settings.Blocking ?? BlockingResponse.DefaultSettings };
         var clients = new NamedClients(edit.Clients, edit.GlobalServicePolicy, edit.SafeSearchProviders);
+        _ = new ClientDnsRecords(edit.Clients, data.Rewrites ?? []);
         return (edit, upstreams, clients, new BlockingResponse(edit.Blocking));
     }
 
@@ -468,12 +474,14 @@ internal sealed class ServiceState : IDisposable
         var (edit, upstreams, clients, blocking) = prepared;
         Volatile.Write(ref status, status with { Message = "Updating" });
         DomainFilter compiled = Compile(edit.CustomRules, data.Lists ?? [], data.SafeBrowsingLists ?? [], subscriptionDirectory, clients);
+        var clientDns = new ClientDnsRecords(edit.Clients ?? [], data.Rewrites ?? []);
         lock (gate)
         {
             Logs.Change(actor, "Resolver settings", DescribeChanges(data.Settings, edit), () =>
             {
                 Save(data with { Settings = edit });
                 Resolver.Update(compiled, upstreams, blocking, edit.DisableIpv6, edit.NeverForwardPrivateReverseLookups);
+                Resolver.UpdateClientDnsRecords(clientDns);
             });
         }
         Volatile.Write(ref status, FilterStatus("Applied", compiled));

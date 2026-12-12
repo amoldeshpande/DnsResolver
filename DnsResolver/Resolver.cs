@@ -6,9 +6,10 @@ internal sealed class Resolver
 {
     private sealed record Configuration(DomainFilter Filter, DnsUpstream[] Upstreams, BlockingResponse Blocking,
         AnswerCache Cache, long Generation, LocalRewrites? LocalRewrites, bool DisableIpv6,
-        bool NeverForwardPrivateReverseLookups);
+        bool NeverForwardPrivateReverseLookups, ClientDnsRecords ClientDnsRecords);
     private Configuration configuration;
     private readonly TimeProvider clock;
+    private ResolverLogs? traceLogs;
     private long filteringPausedUntil;
     private static readonly QueryReason PausedReason = new("Network-wide filtering pause", null, null, null);
     private static readonly QueryReason BypassReason = new("Client bypasses DNS filter rules", null, null, null);
@@ -58,7 +59,7 @@ internal sealed class Resolver
     {
         this.clock = clock;
         configuration = new Configuration(filter, upstreams, blocking, new AnswerCache(), 2, null, disableIpv6,
-            neverForwardPrivateReverseLookups);
+            neverForwardPrivateReverseLookups, ClientDnsRecords.Empty);
     }
 
     public void Update(DomainFilter rules, IPEndPoint upstream, BlockingResponse blocking)
@@ -83,11 +84,16 @@ internal sealed class Resolver
             previous.Upstreams.SequenceEqual(upstreams) && previous.DisableIpv6 == disableIpv6 &&
                 previous.NeverForwardPrivateReverseLookups == neverForwardPrivateReverseLookups
                 ? previous.Cache : new AnswerCache(), previous.Generation + 2, previous.LocalRewrites, disableIpv6,
-            neverForwardPrivateReverseLookups));
+            neverForwardPrivateReverseLookups, previous.ClientDnsRecords));
     }
 
     public void UpdateLocalRewrites(LocalRewrites rewrites) =>
         Volatile.Write(ref configuration, Volatile.Read(ref configuration) with { LocalRewrites = rewrites });
+
+    public void UpdateClientDnsRecords(ClientDnsRecords records) =>
+        Volatile.Write(ref configuration, Volatile.Read(ref configuration) with { ClientDnsRecords = records });
+
+    public void SetTraceLogs(ResolverLogs logs) => Volatile.Write(ref traceLogs, logs);
     public int Resolve(Span<byte> query, Span<byte> response, DnsUpstreamSession upstream,
         bool localOnly, bool tcp, RecentQueries? log, IPAddress client)
     {
@@ -157,9 +163,35 @@ internal sealed class Resolver
             decision = "Private reverse lookup";
             return Error(query, response, end, 3);
         }
+        bool internetClass = DnsPacket.U16(query[(end - 2)..]) == 1;
+        if (internetClass && active.ClientDnsRecords.Contains(name[..nameLength]))
+        {
+            decision = "Named client";
+            if (captureName)
+                reason = new QueryReason("Named client DNS hostname", null, null, null);
+            ResolverLogs? logs = Volatile.Read(ref traceLogs);
+            string? details = logs is not null && logs.TraceLevels.Allows("Resolver", TraceLevel.Debug)
+                ? $"Received {RecordTypeName(questionType)} query for '{name[..nameLength]}' from {client.Address}. " +
+                    active.ClientDnsRecords.DescribeResolution(name[..nameLength], questionType)
+                : null;
+            int responseLength = active.ClientDnsRecords.Write(query, response, end, name[..nameLength], questionType,
+                active.Blocking.Ttl, tcp);
+            if (details is not null)
+            {
+                string responseCode = (response[3] & 15) switch
+                {
+                    0 => "NOERROR",
+                    3 => "NXDOMAIN",
+                    5 => "REFUSED",
+                    _ => $"DNS response code {response[3] & 15}"
+                };
+                logs!.WriteTrace(TraceLevel.Debug, "Resolver", "Named client DNS lookup",
+                    $"{details} Response: {responseCode}; {DnsPacket.U16(response[6..])} answer(s).");
+            }
+            return responseLength;
+        }
         long pauseUntil = Volatile.Read(ref filteringPausedUntil);
         bool paused = pauseUntil != 0 && pauseUntil > Environment.TickCount64;
-        bool internetClass = DnsPacket.U16(query[(end - 2)..]) == 1;
         List<RewriteRules.Record>? localRewrites = client.BypassFilterRules || !internetClass
             ? null : active.LocalRewrites?.Match(name[..nameLength], questionType);
         RuleOrigin? origin = null;
@@ -256,6 +288,13 @@ internal sealed class Resolver
         decision = action == DomainFilter.Action.Allow && !paused ? "Allowed" : "Cached";
         return length > 0 ? length : -1;
     }
+
+    private static string RecordTypeName(ushort type) => type switch
+    {
+        1 => "A",
+        28 => "AAAA",
+        _ => $"record type {type}"
+    };
 
     private static int Forward(Configuration active, Span<byte> query, Span<byte> response, DnsUpstreamSession upstream,
         bool tcp, int end, bool cacheable, bool skipResponseFilter, ClientIdentity client, bool capture,

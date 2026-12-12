@@ -54,6 +54,41 @@ public sealed class MemoryAndReverseLookupTests
     }
 
     [TestMethod]
+    public void ClientDnsHostnameAnswersLocallyAndReturnsNoDataForMissingAddressFamily()
+    {
+        ClientRegistration client = Client("laptop", ["192.0.2.40"]);
+        var filter = new DomainFilter(Array.Empty<string>(), NamedClients.Empty);
+        var upstream = DnsUpstream.Plain(new IPEndPoint(IPAddress.Loopback, 1));
+        var resolver = new Resolver(filter, [upstream], BlockingResponse.Default, TimeProvider.System,
+            false, false);
+        resolver.UpdateClientDnsRecords(new ClientDnsRecords([client], []));
+        using var session = new DnsUpstreamSession();
+        Span<byte> response = stackalloc byte[512];
+
+        int aLength = resolver.Resolve(Query("laptop", 1), response, session, false, false, null, IPAddress.Loopback);
+        Assert.AreEqual(1, DnsPacket.U16(response[6..]));
+        Assert.AreEqual(0, response[3] & 15);
+        Assert.IsTrue(aLength > 0);
+
+        byte[] aaaaQuery = Query("laptop", 28);
+        int aaaaLength = resolver.Resolve(aaaaQuery, response, session, false, false, null, IPAddress.Loopback);
+        Assert.AreEqual(aaaaQuery.Length, aaaaLength);
+        Assert.AreEqual(0, DnsPacket.U16(response[6..]));
+        Assert.AreEqual(0, response[3] & 15);
+    }
+
+    [TestMethod]
+    public void ClientDnsHostnameRejectsCidrsAndNameConflicts()
+    {
+        Assert.Throws<ArgumentException>(() => new ClientDnsRecords(
+            [Client("laptop", ["192.0.2.0/24"])], []));
+        Assert.Throws<ArgumentException>(() => new ClientDnsRecords(
+            [Client("laptop", ["192.0.2.40"]), Client("LAPTOP", ["192.0.2.41"])], []));
+        Assert.Throws<ArgumentException>(() => new ClientDnsRecords(
+            [Client("laptop", ["192.0.2.40"])], [new LocalRewrites.Entry("laptop", "192.0.2.1")]));
+    }
+
+    [TestMethod]
     public void SubscriptionMigrationMovesLegacyRulesToAnInstallationLocalFile()
     {
         string directory = Path.Combine(AppContext.BaseDirectory, "migration-test-" + Guid.NewGuid().ToString("N"));
@@ -95,4 +130,7 @@ public sealed class MemoryAndReverseLookupTests
         writer.Write((byte)1);
         return packet.ToArray();
     }
+
+    private static ClientRegistration Client(string dnsHostname, string[] addresses) =>
+        new(dnsHostname, addresses, [], true, null, false, null, dnsHostname);
 }

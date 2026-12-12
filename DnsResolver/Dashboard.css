@@ -146,6 +146,7 @@ aside nav{display:grid;gap:.25rem}
 @media(max-width:680px){.query-filter-grid{grid-template-columns:minmax(0,1fr)}.live-indicator{white-space:normal}}
 .page-heading{display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:1.1rem}
 .page-heading h1{margin:0}
+.page-description{max-width:78ch;margin:-.45rem 0 1.1rem;color:var(--muted)}
 .refresh-tools{display:flex;align-items:center;justify-content:flex-end;gap:.6rem;flex-wrap:wrap}
 #refresh-status{color:var(--muted);font-size:.82rem}
 #refresh-now{background:#337ab7;border-color:#337ab7;color:#fff;white-space:nowrap}

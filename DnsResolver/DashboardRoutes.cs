@@ -223,7 +223,8 @@ internal static class DashboardRoutes
             replacement = new ClientRegistration(form["name"].ToString().Trim(),
                 form["addresses"].ToString().Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries),
                 Values(form, "tag"), serviceMode == "inherit", policy, form["rules-mode"] == "bypass",
-                form["safe-mode"] == "custom" ? Values(form, "provider") : null);
+                form["safe-mode"] == "custom" ? Values(form, "provider") : null,
+                string.IsNullOrWhiteSpace(form["dns-hostname"]) ? null : form["dns-hostname"].ToString().Trim().ToLowerInvariant());
         }
 
         return state.ApplyDashboardChange(edit =>

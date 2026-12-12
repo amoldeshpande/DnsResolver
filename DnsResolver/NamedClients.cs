@@ -1,7 +1,8 @@
 using System.Net;
 
 internal sealed record ClientRegistration(string Name, string[] Addresses, string[]? Tags,
-    bool UseGlobalServices, ServicePolicy? ServicePolicy, bool BypassFilterRules, string[]? SafeSearchProviders);
+    bool UseGlobalServices, ServicePolicy? ServicePolicy, bool BypassFilterRules, string[]? SafeSearchProviders,
+    string? DnsHostname);
 
 internal readonly record struct ClientIdentity(IPAddress Address, string? Name, uint Tags,
     ClientServices? Services, bool BypassFilterRules, int SafeSearchProviders);
