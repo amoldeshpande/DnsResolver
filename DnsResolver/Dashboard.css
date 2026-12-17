@@ -23,7 +23,7 @@ h1,h2,p,dl{margin:0}h1{font-size:clamp(1.9rem,4vw,2.6rem);line-height:1.15;lette
 .panel{padding:1.15rem 1.3rem;min-width:0}.panel+.panel{margin-top:1rem}
 .grid{display:grid;gap:1rem;grid-template-columns:minmax(0,1.9fr) minmax(15rem,1fr);margin-bottom:1rem}
 .grid>.panel{margin:0}
-.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.75rem;margin:0 0 1rem}
+.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.75rem;margin:0 0 1rem}
 .metric{padding:.72rem 1rem}.metric dt{color:var(--muted);font-size:.87rem}.metric dd{margin:0;font-weight:700;font-size:1.65rem;font-variant-numeric:tabular-nums;letter-spacing:-.04em}
 .section-head,.actions{display:flex;align-items:center;justify-content:space-between;gap:.6rem;flex-wrap:wrap}.section-head{margin-bottom:.75rem}.actions{justify-content:flex-start}
 button,.button{display:inline-block;border:1px solid var(--line);background:white;color:var(--ink);border-radius:6px;padding:.43rem .7rem;text-decoration:none;font-weight:600}
@@ -99,12 +99,12 @@ nav a[aria-current=page]{background:#337ab7}
 .metrics .metric{border:0;color:#fff}
 .metrics .metric:nth-child(1){background:#337ab7}
 .metrics .metric:nth-child(2){background:#d9534f}
-.metrics .metric:nth-child(3){background:#f0ad4e;color:#263746}
-.metrics .metric:nth-child(4){background:#5cb85c}
+.metrics .metric:nth-child(3){background:#5cb85c}
 .metric-link{position:relative}
 .metric-link a{color:inherit;text-decoration:underline;text-underline-offset:.16em}
 .metric-link a::after{content:"";position:absolute;inset:0;border-radius:6px}
 .metric-link a:focus-visible::after{outline:2px solid var(--ink);outline-offset:2px}
+.metric-detail{display:block;font-size:.85rem;font-weight:500;letter-spacing:normal}
 #blocked-domains{margin-bottom:1rem}
 .metrics .metric dt{color:inherit;opacity:.9}
 .chart-24 .bar{background:#337ab7}

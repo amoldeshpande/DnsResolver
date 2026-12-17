@@ -239,8 +239,7 @@ internal static class Dashboard
             <p class="page-description">DNS requests grouped for {Escape(title)}. Counts cover the last 24 hours and are saved in hourly totals every 30 seconds.</p>
             <dl class="metrics" aria-label="Client DNS activity">
               <div class="metric"><dt>Queries</dt><dd>{activity.Queries:N0}</dd></div>
-              <div class="metric metric-link"><dt>Blocked</dt><dd><a href="#blocked-domains">{activity.Blocked:N0}</a></dd></div>
-              <div class="metric"><dt>Blocked share</dt><dd>{(activity.Queries == 0 ? 0 : (double)activity.Blocked / activity.Queries):P1}</dd></div>
+              <div class="metric metric-link"><dt>Blocked</dt><dd><a href="#blocked-domains">{activity.Blocked:N0}<small class="metric-detail">{(activity.Queries == 0 ? 0 : (double)activity.Blocked / activity.Queries):P1}</small></a></dd></div>
               <div class="metric"><dt>Time range</dt><dd>{fromUtc.ToLocalTime():MMM d, HH:mm} to {throughUtc.ToLocalTime():MMM d, HH:mm}</dd></div>
             </dl>
             <div id="blocked-domains">{RankedPanel("Most blocked domains", blockedDomains, "client-blocked-domains")}</div>
@@ -578,8 +577,7 @@ internal static class Dashboard
         body.Append($"""
             <dl class="metrics" aria-label="DNS activity in the last 24 hours">
             <div class="metric"><dt>Queries</dt><dd>{activity.Total:N0}</dd></div>
-            <div class="metric metric-link"><dt>Blocked</dt><dd><a href="/dashboard/blocked" aria-label="View blocked queries">{activity.Blocked:N0}</a></dd></div>
-            <div class="metric"><dt>Blocked share</dt><dd>{ratio:P1}</dd></div>
+            <div class="metric metric-link"><dt>Blocked</dt><dd><a href="/dashboard/blocked">{activity.Blocked:N0}<small class="metric-detail">{ratio:P1}</small></a></dd></div>
             <div class="metric"><dt>Active clients</dt><dd>{activity.ActiveClients:N0}</dd></div></dl>
             <section class="panel activity-chart"><div class="section-head"><h2>DNS activity</h2>
             <span class="caption">Last 24 hours</span></div><div class="chart chart-24" role="group" aria-label="DNS queries per hour over the last 24 hours">
