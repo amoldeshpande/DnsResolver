@@ -239,7 +239,7 @@ internal static class Dashboard
             <p class="page-description">DNS requests grouped for {Escape(title)}. Counts cover the last 24 hours and are saved in hourly totals every 30 seconds.</p>
             <dl class="metrics" aria-label="Client DNS activity">
               <div class="metric"><dt>Queries</dt><dd>{activity.Queries:N0}</dd></div>
-              <div class="metric metric-link"><dt>Blocked</dt><dd><a href="#blocked-domains">{activity.Blocked:N0}<small class="metric-detail">{(activity.Queries == 0 ? 0 : (double)activity.Blocked / activity.Queries):P1}</small></a></dd></div>
+              <div class="metric"><dt>Blocked</dt><dd><a href="#blocked-domains">{activity.Blocked:N0}</a><small class="metric-detail">{(activity.Queries == 0 ? 0 : (double)activity.Blocked / activity.Queries):P1}</small></dd></div>
               <div class="metric"><dt>Time range</dt><dd>{fromUtc.ToLocalTime():MMM d, HH:mm} to {throughUtc.ToLocalTime():MMM d, HH:mm}</dd></div>
             </dl>
             <div id="blocked-domains">{RankedPanel("Most blocked domains", blockedDomains, "client-blocked-domains")}</div>
@@ -258,8 +258,12 @@ internal static class Dashboard
         return Document("Client activity", body.ToString());
     }
 
-    public static string BlockedPage(DashboardStatistics.BlockedDistribution activity, string? domain)
+    public static string BlockedPage(DashboardStatistics.BlockedDistribution activity, string? domain, string? source)
     {
+        string sourceQuery = source is null ? "" : "source=" + Uri.EscapeDataString(source);
+        string domainLink = "/dashboard/blocked?" + (source is null ? "" : sourceQuery + "&amp;") + "domain=";
+        string back = domain is null && source is null ? "/dashboard/overview" :
+            domain is not null && source is not null ? "/dashboard/blocked?" + sourceQuery : "/dashboard/blocked";
         var body = new StringBuilder("""
             <div class="shell"><aside><p class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>DNS Filter</p><nav aria-label="Main navigation">
             """);
@@ -271,15 +275,34 @@ internal static class Dashboard
             </header><main><div class="page-heading"><h1>{(domain is null ? "Blocked queries" : "Blocked domain")}</h1></div>
             <p class="page-description">{(domain is null ? "Domains and clients with blocked DNS requests" : $"Clients blocked from reaching {Escape(domain)}")} in the last 24 hours. Counts are saved every 30 seconds.</p>
             <dl class="metrics"><div class="metric"><dt>Blocked queries</dt><dd>{activity.Total:N0}</dd></div></dl>
-            <p><a href="{(domain is null ? "/dashboard/overview" : "/dashboard/blocked")}">Back to {(domain is null ? "overview" : "blocked queries")}</a></p>
+            <p><a href="{back}">Back to {(domain is null && source is null ? "overview" : "blocked queries")}</a></p>
             """);
+        if (source is not null)
+            body.Append($"""<p>Filtered by <strong>{Escape(BlockSourceLabel(source))}</strong>. Older blocks without client and domain details are excluded. <a href="/dashboard/blocked">Show all sources</a></p>""");
+        else if (domain is null)
+        {
+            body.Append("""<section class="panel"><h2>Blocked by source</h2><div class="scroll"><table><thead><tr><th>Source</th><th>Blocked</th><th>Share of blocks</th></tr></thead><tbody>""");
+            foreach (var item in activity.Sources)
+            {
+                double share = activity.Total == 0 ? 0 : (double)item.Value / activity.Total;
+                string width = (100 * share).ToString("0.####", System.Globalization.CultureInfo.InvariantCulture);
+                body.Append($"""
+                    <tr><td><a href="/dashboard/blocked?source={Uri.EscapeDataString(item.Name)}">{Escape(BlockSourceLabel(item.Name))}</a>
+                    <div class="source-track"><div style="width:{width}%"></div></div></td>
+                    <td>{item.Value:N0}</td><td>{share:P1}</td></tr>
+                    """);
+            }
+            if (activity.Sources.Length == 0)
+                body.Append("""<tr><td colspan="3">No blocked queries in this period.</td></tr>""");
+            body.Append("</tbody></table></div></section>");
+        }
         if (domain is null)
         {
             body.Append("""<section class="panel"><h2>Most blocked domains</h2><div class="scroll"><table><thead><tr><th>Domain</th><th>Blocked</th><th>Share</th></tr></thead><tbody>""");
             foreach (DashboardStatistics.Count item in activity.Domains)
             {
                 double share = activity.Total == 0 ? 0 : (double)item.Value / activity.Total;
-                body.Append($"""<tr><td class="mono"><a href="/dashboard/blocked?domain={Escape(Uri.EscapeDataString(item.Name))}">{Escape(item.Name)}</a></td><td>{item.Value:N0}</td><td>{share:P1}</td></tr>""");
+                body.Append($"""<tr><td class="mono"><a href="{domainLink}{Escape(Uri.EscapeDataString(item.Name))}">{Escape(item.Name)}</a></td><td>{item.Value:N0}</td><td>{share:P1}</td></tr>""");
             }
             if (activity.Domains.Length == 0)
                 body.Append("<tr><td colspan=\"3\">No blocked queries in this period.</td></tr>");
@@ -295,7 +318,7 @@ internal static class Dashboard
         {
             body.Append($"""<tr><td class="mono"><a href="/dashboard/client-activity?client={Escape(Uri.EscapeDataString(client.Client))}">{Escape(client.Client)}</a></td><td>{client.Total:N0}</td>""");
             if (domain is null)
-                body.Append($"""<td class="mono"><a href="/dashboard/blocked?domain={Escape(Uri.EscapeDataString(client.Domain))}">{Escape(client.Domain)}</a></td><td>{client.DomainCount:N0}</td>""");
+                body.Append($"""<td class="mono"><a href="{domainLink}{Escape(Uri.EscapeDataString(client.Domain))}">{Escape(client.Domain)}</a></td><td>{client.DomainCount:N0}</td>""");
             else
                 body.Append($"<td>{(activity.Total == 0 ? 0 : (double)client.Total / activity.Total):P1}</td>");
             body.Append("</tr>");
@@ -577,7 +600,8 @@ internal static class Dashboard
         body.Append($"""
             <dl class="metrics" aria-label="DNS activity in the last 24 hours">
             <div class="metric"><dt>Queries</dt><dd>{activity.Total:N0}</dd></div>
-            <div class="metric metric-link"><dt>Blocked</dt><dd><a href="/dashboard/blocked">{activity.Blocked:N0}<small class="metric-detail">{ratio:P1}</small></a></dd></div>
+            <div class="metric blocked-overview"><dt>Blocked</dt><dd><a href="/dashboard/blocked">{activity.Blocked:N0}</a><small class="metric-detail">{ratio:P1}</small></dd>
+            {BlockAttribution(activity.BlockAttribution, activity.Blocked)}</div>
             <div class="metric"><dt>Active clients</dt><dd>{activity.ActiveClients:N0}</dd></div></dl>
             <section class="panel activity-chart"><div class="section-head"><h2>DNS activity</h2>
             <span class="caption">Last 24 hours</span></div><div class="chart chart-24" role="group" aria-label="DNS queries per hour over the last 24 hours">
@@ -602,6 +626,43 @@ internal static class Dashboard
             </div>
             """);
         return body.ToString();
+    }
+
+    private static string BlockAttribution(DashboardStatistics.Count[] counts, long blocked)
+    {
+        if (counts.Length == 0 || blocked == 0)
+            return "";
+        ReadOnlySpan<string> colors = ["#337ab7", "#f0ad4e", "#7952a3", "#5cb85c", "#d9534f", "#48a9a6", "#a76b43", "#66788a"];
+        var segments = new StringBuilder();
+        int previousColor = -1;
+        foreach (DashboardStatistics.Count item in counts)
+        {
+            if (item.Value <= 0)
+                continue;
+            uint hash = 2166136261;
+            foreach (char character in item.Name)
+                hash = unchecked((hash ^ character) * 16777619);
+            int color = (int)(hash % (uint)colors.Length);
+            if (color == previousColor)
+                color = (color + 1) % colors.Length;
+            previousColor = color;
+            double share = (double)item.Value / blocked;
+            string description = $"{BlockSourceLabel(item.Name)}: {item.Value:N0} ({share:P1})";
+            segments.Append($"""<span class="block-segment" tabindex="0" role="img" aria-label="{Escape(description)}" data-tooltip="{Escape(description)}" style="--segment-color:{colors[color]};flex-grow:{item.Value}"></span>""");
+        }
+        return $"""<div class="block-attribution" role="group" aria-label="Blocked query sources">{segments}</div>""";
+    }
+
+    private static string BlockSourceLabel(string source)
+    {
+        const string safeBrowsing = "Safe Browsing: ";
+        bool safe = source.StartsWith(safeBrowsing, StringComparison.Ordinal);
+        string address = safe ? source[safeBrowsing.Length..] : source;
+        if (!Uri.TryCreate(address, UriKind.Absolute, out Uri? uri) || uri.Scheme is not ("http" or "https"))
+            return source;
+        string file = Path.GetFileName(uri.AbsolutePath);
+        string label = file.Length == 0 ? uri.Host : $"{file} ({uri.Host})";
+        return safe ? safeBrowsing + label : label;
     }
 
     internal static string RankedPanel(string title, DashboardStatistics.Count[] counts, string kind)

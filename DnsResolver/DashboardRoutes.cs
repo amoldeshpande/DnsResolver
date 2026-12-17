@@ -55,7 +55,8 @@ internal static class DashboardRoutes
                 ? value.ToString().Trim().TrimEnd('.').ToLowerInvariant() : null;
             if (domain is { Length: 0 or > 253 })
                 return Results.BadRequest("Enter a valid domain.");
-            return Html(Dashboard.BlockedPage(runtime.State.Logs.Statistics.BlockedActivity(domain), domain), 200);
+            string? source = context.Request.Query["source"].FirstOrDefault();
+            return Html(Dashboard.BlockedPage(runtime.State.Logs.Statistics.BlockedActivity(domain, source), domain, source), 200);
         });
         app.MapGet("/dashboard/{page}", (HttpContext context, string page) =>
         {

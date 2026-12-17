@@ -3,9 +3,9 @@ using Microsoft.Data.Sqlite;
 internal sealed class SqliteActivityStore : IDisposable
 {
     internal sealed record Delta(DateTime HourUtc, string Client, string Domain, ushort Type,
-        string Decision, string Source, long Count);
+        string Decision, string Source, string? BlockSource, long Count);
 
-    private const int SchemaVersion = 1;
+    private const int SchemaVersion = 3;
     private const int VacuumPagesPerSweep = 256;
     private const int HoursInDay = 24;
     private readonly string writeConnectionString;
@@ -75,6 +75,7 @@ internal sealed class SqliteActivityStore : IDisposable
         var countParameter = upsert.Parameters.Add("$count", SqliteType.Integer);
         upsert.Prepare();
 
+        var attribution = new Dictionary<(long Hour, string Source, string Client, string Domain), long>();
         foreach (Delta delta in deltas)
         {
             hourParameter.Value = ToHour(delta.HourUtc);
@@ -85,6 +86,35 @@ internal sealed class SqliteActivityStore : IDisposable
             sourceParameter.Value = delta.Source;
             countParameter.Value = delta.Count;
             upsert.ExecuteNonQuery();
+            if (delta.Decision.StartsWith("Blocked", StringComparison.Ordinal))
+            {
+                var key = (ToHour(delta.HourUtc), delta.BlockSource ?? "Unattributed", delta.Client, delta.Domain);
+                attribution.TryGetValue(key, out long count);
+                attribution[key] = count + delta.Count;
+            }
+        }
+
+        using var blockCounts = writer.CreateCommand();
+        blockCounts.Transaction = transaction;
+        blockCounts.CommandText = """
+            INSERT INTO BlockAttribution (HourUtc, Source, Client, Domain, QueryCount)
+            VALUES ($hour, $source, $client, $domain, $count)
+            ON CONFLICT (HourUtc, Source, Client, Domain) DO UPDATE SET QueryCount = QueryCount + excluded.QueryCount;
+            """;
+        var blockHour = blockCounts.Parameters.Add("$hour", SqliteType.Integer);
+        var blockSource = blockCounts.Parameters.Add("$source", SqliteType.Text);
+        var blockCount = blockCounts.Parameters.Add("$count", SqliteType.Integer);
+        var blockClient = blockCounts.Parameters.Add("$client", SqliteType.Text);
+        var blockDomain = blockCounts.Parameters.Add("$domain", SqliteType.Text);
+        blockCounts.Prepare();
+        foreach (var ((hour, source, client, domain), count) in attribution)
+        {
+            blockClient.Value = client;
+            blockDomain.Value = domain;
+            blockHour.Value = hour;
+            blockSource.Value = source;
+            blockCount.Value = count;
+            blockCounts.ExecuteNonQuery();
         }
 
         transaction.Commit();
@@ -135,21 +165,28 @@ internal sealed class SqliteActivityStore : IDisposable
                 found ? value.Value : 0, found ? value.Blocked : 0);
         }
 
+        DashboardStatistics.Count[] attribution = ReadBlockAttribution(connection, startHour, endHour, blocked, null);
         return new DashboardStatistics.Activity(total, blocked, activeClients, timeline,
-            clients.Take(10).ToArray(), domains.Take(10).ToArray(), blockedDomains, types, sources);
+            clients.Take(10).ToArray(), domains.Take(10).ToArray(), blockedDomains, types, sources, attribution);
     }
 
-    public DashboardStatistics.BlockedPair[] BlockedPairs(string? domain)
+    public DashboardStatistics.BlockedPair[] BlockedPairs(string? domain, string? source,
+        out DashboardStatistics.Count[] sources)
     {
         DateTime now = DateTime.UtcNow;
         DateTime end = new(now.Year, now.Month, now.Day, now.Hour, 0, 0, DateTimeKind.Utc);
         using var connection = new SqliteConnection(readConnectionString);
         connection.Open();
         using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT Client, Domain, SUM(QueryCount) FROM QueryCounts
-            WHERE HourUtc BETWEEN $start AND $end AND Decision LIKE 'Blocked%'
-            """ + (domain is null ? "" : " AND Domain = $domain") + " GROUP BY Client, Domain;";
+        using var snapshot = connection.BeginTransaction(deferred: true);
+        command.Transaction = snapshot;
+        command.CommandText = "SELECT Client, Domain, SUM(QueryCount) FROM " +
+            (source is null ? "QueryCounts WHERE Decision LIKE 'Blocked%'" :
+                "BlockAttribution WHERE Source = $source AND Client <> ''") +
+            " AND HourUtc BETWEEN $start AND $end" +
+            (domain is null ? "" : " AND Domain = $domain") + " GROUP BY Client, Domain;";
+        if (source is not null)
+            command.Parameters.AddWithValue("$source", source);
         AddRange(command, ToHour(end.AddHours(-(HoursInDay - 1))), ToHour(end));
         if (domain is not null)
             command.Parameters.AddWithValue("$domain", domain);
@@ -157,6 +194,10 @@ internal sealed class SqliteActivityStore : IDisposable
         using SqliteDataReader reader = command.ExecuteReader();
         while (reader.Read())
             result.Add(new DashboardStatistics.BlockedPair(reader.GetString(0), reader.GetString(1), reader.GetInt64(2)));
+        reader.Close();
+        sources = domain is null && source is null
+            ? ReadBlockAttribution(connection, ToHour(end.AddHours(-(HoursInDay - 1))), ToHour(end),
+                result.Sum(static pair => pair.Count), snapshot) : [];
         return result.ToArray();
     }
 
@@ -224,7 +265,7 @@ internal sealed class SqliteActivityStore : IDisposable
     {
         using (var command = writer.CreateCommand())
         {
-            command.CommandText = "DELETE FROM QueryCounts WHERE HourUtc < $cutoff;";
+            command.CommandText = "DELETE FROM QueryCounts WHERE HourUtc < $cutoff; DELETE FROM BlockAttribution WHERE HourUtc < $cutoff;";
             command.Parameters.AddWithValue("$cutoff", ToHour(cutoff));
             command.ExecuteNonQuery();
         }
@@ -277,8 +318,76 @@ internal sealed class SqliteActivityStore : IDisposable
                 """;
             command.ExecuteNonQuery();
             transaction.Commit();
+            version = 1;
+        }
+        if (version == 1)
+        {
+            using SqliteTransaction transaction = writer.BeginTransaction();
+            using var command = writer.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = """
+                CREATE TABLE BlockAttribution (
+                    HourUtc INTEGER NOT NULL,
+                    Source TEXT NOT NULL,
+                    QueryCount INTEGER NOT NULL,
+                    PRIMARY KEY (HourUtc, Source)
+                ) WITHOUT ROWID;
+                PRAGMA user_version=2;
+                """;
+            command.ExecuteNonQuery();
+            transaction.Commit();
+        }
+        if (version < 3)
+        {
+            // Older hourly totals have no client or domain. Keep them only in the source summary.
+            using var transaction = writer.BeginTransaction();
+            using var upgrade = writer.CreateCommand();
+            upgrade.Transaction = transaction;
+            upgrade.CommandText = """
+                ALTER TABLE BlockAttribution RENAME TO HourlyBlocks;
+                CREATE TABLE BlockAttribution (
+                    HourUtc INTEGER NOT NULL, Source TEXT NOT NULL, Client TEXT NOT NULL,
+                    Domain TEXT NOT NULL, QueryCount INTEGER NOT NULL,
+                    PRIMARY KEY (HourUtc, Source, Client, Domain)
+                ) WITHOUT ROWID;
+                INSERT INTO BlockAttribution SELECT HourUtc, Source, '', '', QueryCount FROM HourlyBlocks;
+                DROP TABLE HourlyBlocks;
+                PRAGMA user_version=3;
+                """;
+            upgrade.ExecuteNonQuery();
+            transaction.Commit();
         }
         Execute(writer, "DELETE FROM WriteBatches;");
+    }
+
+    private static DashboardStatistics.Count[] ReadBlockAttribution(SqliteConnection connection,
+        long startHour, long endHour, long blocked, SqliteTransaction? transaction)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT Source, SUM(QueryCount) FROM BlockAttribution
+            WHERE HourUtc BETWEEN $start AND $end GROUP BY Source ORDER BY SUM(QueryCount) DESC, Source;
+            """;
+        AddRange(command, startHour, endHour);
+        var counts = new List<DashboardStatistics.Count>();
+        long attributed = 0;
+        using SqliteDataReader reader = command.ExecuteReader();
+        while (reader.Read())
+        {
+            long count = reader.GetInt64(1);
+            counts.Add(new DashboardStatistics.Count(reader.GetString(0), count));
+            attributed += count;
+        }
+        if (blocked > attributed)
+        {
+            int index = counts.FindIndex(static item => item.Name == "Unattributed");
+            if (index < 0)
+                counts.Add(new DashboardStatistics.Count("Unattributed", blocked - attributed));
+            else
+                counts[index] = new("Unattributed", counts[index].Value + blocked - attributed);
+        }
+        return counts.OrderByDescending(static item => item.Value).ToArray();
     }
 
     private static DashboardStatistics.Count[] ReadCounts(SqliteConnection connection, string column,

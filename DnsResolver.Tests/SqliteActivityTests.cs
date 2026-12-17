@@ -23,6 +23,66 @@ public sealed class SqliteActivityTests
     }
 
     [TestMethod]
+    public void ExistingCountsRemainUnattributedAfterSchemaUpgrade()
+    {
+        DateTime hour = CurrentHour();
+        using (var store = new SqliteActivityStore(directory))
+            store.Write(Guid.NewGuid(), [Delta(hour, "192.0.2.10", "old.example", "Blocked", 7)]);
+        SqliteConnection.ClearAllPools();
+        using (var connection = new SqliteConnection($"Data Source={Path.Combine(directory, "activity.db")}"))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "DROP TABLE BlockAttribution; PRAGMA user_version=1;";
+            command.ExecuteNonQuery();
+        }
+        using var upgraded = new SqliteActivityStore(directory);
+        DashboardStatistics.Activity activity = upgraded.Last24Hours();
+        Assert.AreEqual(7L, activity.Blocked);
+        Assert.AreEqual("Unattributed", activity.BlockAttribution.Single().Name);
+        Assert.AreEqual(7L, activity.BlockAttribution.Single().Value);
+    }
+
+    [TestMethod]
+    public void BlockAttributionPersistsWinningSourcesAndIncludesUnknownCounts()
+    {
+        using (var statistics = new DashboardStatistics(directory))
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            var reason = new QueryReason("https://lists.example/ads.txt", null, null, null);
+            var query = new RecentQueries.Query(now, "ads.example", "192.0.2.10", "Blocked", null, reason, false, 1, null);
+            statistics.Record(query);
+            statistics.Record(query);
+            statistics.Record(query with { Decision = "Blocked service", Reason = new QueryReason("Service", null, null, null) });
+            statistics.Record(query with { Reason = null });
+            statistics.Record(query with { Decision = "Allowed" });
+            statistics.Flush(now.UtcDateTime);
+            statistics.Flush(now.UtcDateTime);
+        }
+
+        using var reopened = new SqliteActivityStore(Path.Combine(directory, "statistics"));
+        DashboardStatistics.Activity activity = reopened.Last24Hours();
+        Assert.AreEqual(4L, activity.Blocked);
+        Assert.AreEqual(2L, activity.BlockAttribution.Single(static item => item.Name == "https://lists.example/ads.txt").Value);
+        Assert.AreEqual(1L, activity.BlockAttribution.Single(static item => item.Name == "Service").Value);
+        Assert.AreEqual(1L, activity.BlockAttribution.Single(static item => item.Name == "Unattributed").Value);
+    }
+
+    [TestMethod]
+    public void BlockAttributionSurvivesBatchRetryAndExpiresWithCounts()
+    {
+        using var store = new SqliteActivityStore(directory);
+        DateTime hour = CurrentHour();
+        var delta = Delta(hour, "192.0.2.10", "ads.example", "Blocked", 5) with { BlockSource = "list" };
+        Guid batch = Guid.NewGuid();
+        store.Write(batch, [delta]);
+        store.Write(batch, [delta]);
+        Assert.AreEqual(5L, store.Last24Hours().BlockAttribution.Single().Value);
+        store.Maintain(hour.AddHours(1));
+        Assert.AreEqual(0, store.Last24Hours().BlockAttribution.Length);
+    }
+
+    [TestMethod]
     public void ClientActivityShowsDomainsRankedByBlockedCount()
     {
         DateTime hour = CurrentHour();
@@ -343,7 +403,7 @@ public sealed class SqliteActivityTests
     }
 
     private static SqliteActivityStore.Delta Delta(DateTime hour, string client, string domain,
-        string decision, long count) => new(hour, client, domain, 1, decision, "Upstream", count);
+        string decision, long count) => new(hour, client, domain, 1, decision, "Upstream", null, count);
 
     private static DashboardStatistics.Filter Filter(DateTime from, DateTime through, string? client,
         DashboardStatistics.Dimension[] groupBy) => new(from, through, client, null, null, null, null, groupBy);

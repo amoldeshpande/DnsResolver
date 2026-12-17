@@ -10,13 +10,13 @@ internal sealed class DashboardStatistics : IDisposable
     internal sealed record Breakdown(long Queries, long Blocked, Group[] Groups);
     internal sealed record Activity(long Total, long Blocked, int ActiveClients,
         (string Label, long Value, long Blocked)[] Hours, Count[] TopClients, Count[] TopDomains, Count[] TopBlockedDomains,
-        Count[] Types, Count[] Sources);
+        Count[] Types, Count[] Sources, Count[] BlockAttribution);
     internal sealed record BlockedPair(string Client, string Domain, long Count);
     internal sealed record BlockedClient(string Client, long Total, string Domain, long DomainCount);
-    internal sealed record BlockedDistribution(long Total, Count[] Domains, BlockedClient[] Clients);
+    internal sealed record BlockedDistribution(long Total, Count[] Domains, BlockedClient[] Clients, Count[] Sources);
 
     private readonly record struct Fact(DateTime HourUtc, string Client, string Domain, ushort Type,
-        string Decision, string Source);
+        string Decision, string Source, string? BlockSource);
 
     private sealed class Counter
     {
@@ -63,8 +63,9 @@ internal sealed class DashboardStatistics : IDisposable
         string source = query.Upstream ?? (query.Decision == "Cached" ? "Cache" :
             query.Decision == "Failed" ? "Upstream failure" :
             query.Decision is "Forwarded" or "Blocked by upstream answer" ? "Upstream" : "Local rules");
+        string? blockSource = query.Decision.StartsWith("Blocked", StringComparison.Ordinal) ? query.Reason?.Source : null;
         var fact = new Fact(hour, query.Client, query.Domain.TrimEnd('.').ToLowerInvariant(), query.Type,
-            query.Decision, source);
+            query.Decision, source, blockSource);
         Counter counter = counters.GetOrAdd(fact, static _ => new Counter());
         Interlocked.Increment(ref counter.Value);
         dirty.TryAdd(fact, 0);
@@ -72,9 +73,11 @@ internal sealed class DashboardStatistics : IDisposable
 
     public Activity Last24Hours() => store.Last24Hours();
 
-    public BlockedDistribution BlockedActivity(string? domain)
+    public BlockedDistribution BlockedActivity(string? domain) => BlockedActivity(domain, null);
+
+    public BlockedDistribution BlockedActivity(string? domain, string? source)
     {
-        BlockedPair[] pairs = store.BlockedPairs(domain);
+        BlockedPair[] pairs = store.BlockedPairs(domain, source, out Count[] sources);
         Count[] domains = pairs.GroupBy(static pair => pair.Domain, StringComparer.Ordinal)
             .Select(static group => new Count(group.Key, group.Sum(static pair => pair.Count)))
             .OrderByDescending(static item => item.Value).ThenBy(static item => item.Name, StringComparer.Ordinal).ToArray();
@@ -86,7 +89,7 @@ internal sealed class DashboardStatistics : IDisposable
                 return new BlockedClient(group.Key, group.Sum(static pair => pair.Count), top.Domain, top.Count);
             })
             .OrderByDescending(static item => item.Total).ThenBy(static item => item.Client, StringComparer.Ordinal).ToArray();
-        return new BlockedDistribution(domains.Sum(static item => item.Value), domains, clients);
+        return new BlockedDistribution(domains.Sum(static item => item.Value), domains, clients, sources);
     }
 
     public Breakdown Query(Filter filter) => store.Query(filter);
@@ -131,7 +134,7 @@ internal sealed class DashboardStatistics : IDisposable
 
         store.Write(batch.Id, batch.Entries.Select(static entry => new SqliteActivityStore.Delta(
             entry.Fact.HourUtc, entry.Fact.Client, entry.Fact.Domain, entry.Fact.Type,
-            entry.Fact.Decision, entry.Fact.Source, entry.Delta)));
+            entry.Fact.Decision, entry.Fact.Source, entry.Fact.BlockSource, entry.Delta)));
         foreach (FlushEntry entry in batch.Entries)
             entry.Counter.Persisted = entry.Value;
         pendingBatch = null;
