@@ -119,10 +119,11 @@ internal sealed class SqliteActivityStore : IDisposable
             activeClients = reader.GetInt32(2);
         }
 
-        DashboardStatistics.Count[] clients = ReadCounts(connection, "Client", startHour, endHour);
-        DashboardStatistics.Count[] domains = ReadCounts(connection, "Domain", startHour, endHour);
-        DashboardStatistics.Count[] types = ReadCounts(connection, "RecordType", startHour, endHour);
-        DashboardStatistics.Count[] sources = ReadCounts(connection, "Source", startHour, endHour);
+        DashboardStatistics.Count[] clients = ReadCounts(connection, "Client", startHour, endHour, false);
+        DashboardStatistics.Count[] domains = ReadCounts(connection, "Domain", startHour, endHour, false);
+        DashboardStatistics.Count[] blockedDomains = ReadCounts(connection, "Domain", startHour, endHour, true);
+        DashboardStatistics.Count[] types = ReadCounts(connection, "RecordType", startHour, endHour, false);
+        DashboardStatistics.Count[] sources = ReadCounts(connection, "Source", startHour, endHour, false);
         var hourCounts = ReadHours(connection, startHour, endHour);
         var timeline = new (string Label, long Value, long Blocked)[HoursInDay];
         for (int index = 0; index < timeline.Length; index++)
@@ -135,7 +136,28 @@ internal sealed class SqliteActivityStore : IDisposable
         }
 
         return new DashboardStatistics.Activity(total, blocked, activeClients, timeline,
-            clients.Take(10).ToArray(), domains.Take(10).ToArray(), types, sources);
+            clients.Take(10).ToArray(), domains.Take(10).ToArray(), blockedDomains, types, sources);
+    }
+
+    public DashboardStatistics.BlockedPair[] BlockedPairs(string? domain)
+    {
+        DateTime now = DateTime.UtcNow;
+        DateTime end = new(now.Year, now.Month, now.Day, now.Hour, 0, 0, DateTimeKind.Utc);
+        using var connection = new SqliteConnection(readConnectionString);
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT Client, Domain, SUM(QueryCount) FROM QueryCounts
+            WHERE HourUtc BETWEEN $start AND $end AND Decision LIKE 'Blocked%'
+            """ + (domain is null ? "" : " AND Domain = $domain") + " GROUP BY Client, Domain;";
+        AddRange(command, ToHour(end.AddHours(-(HoursInDay - 1))), ToHour(end));
+        if (domain is not null)
+            command.Parameters.AddWithValue("$domain", domain);
+        var result = new List<DashboardStatistics.BlockedPair>();
+        using SqliteDataReader reader = command.ExecuteReader();
+        while (reader.Read())
+            result.Add(new DashboardStatistics.BlockedPair(reader.GetString(0), reader.GetString(1), reader.GetInt64(2)));
+        return result.ToArray();
     }
 
     public DashboardStatistics.Breakdown Query(DashboardStatistics.Filter filter)
@@ -260,12 +282,14 @@ internal sealed class SqliteActivityStore : IDisposable
     }
 
     private static DashboardStatistics.Count[] ReadCounts(SqliteConnection connection, string column,
-        long startHour, long endHour)
+        long startHour, long endHour, bool blockedOnly)
     {
         if (column is not ("Client" or "Domain" or "RecordType" or "Source"))
             throw new ArgumentException("Unsupported statistics grouping field.", nameof(column));
         using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT {column}, SUM(QueryCount) FROM QueryCounts WHERE HourUtc BETWEEN $start AND $end GROUP BY {column} ORDER BY SUM(QueryCount) DESC;";
+        command.CommandText = $"SELECT {column}, SUM(QueryCount) FROM QueryCounts WHERE HourUtc BETWEEN $start AND $end" +
+            (blockedOnly ? " AND Decision LIKE 'Blocked%'" : "") +
+            $" GROUP BY {column} ORDER BY SUM(QueryCount) DESC, {column}" + (blockedOnly ? " LIMIT 10;" : ";");
         AddRange(command, startHour, endHour);
         using SqliteDataReader reader = command.ExecuteReader();
         var result = new List<DashboardStatistics.Count>();

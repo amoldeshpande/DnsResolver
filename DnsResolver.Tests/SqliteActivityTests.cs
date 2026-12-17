@@ -23,6 +23,60 @@ public sealed class SqliteActivityTests
     }
 
     [TestMethod]
+    public void ClientActivityShowsDomainsRankedByBlockedCount()
+    {
+        DateTime hour = CurrentHour();
+        var activity = new DashboardStatistics.Breakdown(30, 9,
+        [
+            new DashboardStatistics.Group(["allowed.example"], 20, 0),
+            new DashboardStatistics.Group(["alpha.example"], 7, 3),
+            new DashboardStatistics.Group(["beta.example"], 3, 6)
+        ]);
+        string page = Dashboard.ClientActivityPage("192.0.2.10", null, activity, hour.AddHours(-23), hour);
+        int start = page.IndexOf("id=\"blocked-domains\"", StringComparison.Ordinal);
+        int end = page.IndexOf("Domains queried", start, StringComparison.Ordinal);
+        Assert.IsTrue(start >= 0 && end > start);
+        string panel = page[start..end];
+        int beta = panel.IndexOf("beta.example", StringComparison.Ordinal);
+        int alpha = panel.IndexOf("alpha.example", StringComparison.Ordinal);
+        Assert.IsTrue(beta >= 0 && alpha > beta);
+        Assert.IsFalse(panel.Contains("allowed.example", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public void BlockedDistributionsRankDomainsAndClientsAndFilterByDomain()
+    {
+        DateTime hour = CurrentHour().AddHours(-1);
+        using (var store = new SqliteActivityStore(Path.Combine(directory, "statistics")))
+        {
+            store.Write(Guid.NewGuid(),
+            [
+                Delta(hour, "192.0.2.10", "alpha.example", "Forwarded", 100),
+                Delta(hour, "192.0.2.10", "alpha.example", "Blocked", 4),
+                Delta(hour, "192.0.2.10", "beta.example", "Blocked service", 6),
+                Delta(hour, "192.0.2.11", "alpha.example", "Blocked by upstream answer", 5),
+                Delta(hour, "192.0.2.12", "gamma.example", "Forwarded", 20)
+            ]);
+            CollectionAssert.AreEqual(new[] { "alpha.example", "beta.example" },
+                store.Last24Hours().TopBlockedDomains.Select(static item => item.Name).ToArray());
+        }
+
+        using var statistics = new DashboardStatistics(directory);
+        DashboardStatistics.BlockedDistribution all = statistics.BlockedActivity(null);
+        Assert.AreEqual(15L, all.Total);
+        Assert.AreEqual("192.0.2.10", all.Clients[0].Client);
+        Assert.AreEqual(10L, all.Clients[0].Total);
+        Assert.AreEqual("beta.example", all.Clients[0].Domain);
+        Assert.AreEqual(6L, all.Clients[0].DomainCount);
+
+        DashboardStatistics.BlockedDistribution domain = statistics.BlockedActivity("alpha.example");
+        Assert.AreEqual(9L, domain.Total);
+        Assert.AreEqual("192.0.2.11", domain.Clients[0].Client);
+        Assert.AreEqual(5L, domain.Clients[0].Total);
+        Assert.AreEqual(0L, statistics.BlockedActivity("missing.example").Total);
+    }
+
+    [TestMethod]
     public void ClientFilterGroupsDomainsAndCountsBlockedDecisions()
     {
         using var store = new SqliteActivityStore(directory);

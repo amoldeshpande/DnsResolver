@@ -101,6 +101,11 @@ nav a[aria-current=page]{background:#337ab7}
 .metrics .metric:nth-child(2){background:#d9534f}
 .metrics .metric:nth-child(3){background:#f0ad4e;color:#263746}
 .metrics .metric:nth-child(4){background:#5cb85c}
+.metric-link{position:relative}
+.metric-link a{color:inherit;text-decoration:underline;text-underline-offset:.16em}
+.metric-link a::after{content:"";position:absolute;inset:0;border-radius:6px}
+.metric-link a:focus-visible::after{outline:2px solid var(--ink);outline-offset:2px}
+#blocked-domains{margin-bottom:1rem}
 .metrics .metric dt{color:inherit;opacity:.9}
 .chart-24 .bar{background:#337ab7}
 .chart-24 .bar b{background:#d9534f}

@@ -61,7 +61,7 @@ public sealed class MemoryAndReverseLookupTests
         var upstream = DnsUpstream.Plain(new IPEndPoint(IPAddress.Loopback, 1));
         var resolver = new Resolver(filter, [upstream], BlockingResponse.Default, TimeProvider.System,
             false, false);
-        resolver.UpdateClientDnsRecords(new ClientDnsRecords([client], []));
+        resolver.UpdateClientDnsRecords(new ClientDnsRecords([client], [], null));
         using var session = new DnsUpstreamSession();
         Span<byte> response = stackalloc byte[512];
 
@@ -81,11 +81,11 @@ public sealed class MemoryAndReverseLookupTests
     public void ClientDnsHostnameRejectsCidrsAndNameConflicts()
     {
         Assert.Throws<ArgumentException>(() => new ClientDnsRecords(
-            [Client("laptop", ["192.0.2.0/24"])], []));
+            [Client("laptop", ["192.0.2.0/24"])], [], null));
         Assert.Throws<ArgumentException>(() => new ClientDnsRecords(
-            [Client("laptop", ["192.0.2.40"]), Client("LAPTOP", ["192.0.2.41"])], []));
+            [Client("laptop", ["192.0.2.40"]), Client("LAPTOP", ["192.0.2.41"])], [], null));
         Assert.Throws<ArgumentException>(() => new ClientDnsRecords(
-            [Client("laptop", ["192.0.2.40"])], [new LocalRewrites.Entry("laptop", "192.0.2.1")]));
+            [Client("laptop", ["192.0.2.40"])], [new LocalRewrites.Entry("laptop", "192.0.2.1")], null));
     }
 
     [TestMethod]

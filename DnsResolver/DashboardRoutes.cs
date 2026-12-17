@@ -47,6 +47,16 @@ internal static class DashboardRoutes
             DashboardStatistics.Breakdown activity = runtime.State.Logs.Statistics.Query(filter);
             return Html(Dashboard.ClientActivityPage(address.ToString(), null, activity, from, through), 200);
         });
+        app.MapGet("/dashboard/blocked", (HttpContext context) =>
+        {
+            if (!ServiceApp.Valid(context, runtime.State))
+                return Results.Redirect("/");
+            string? domain = context.Request.Query.TryGetValue("domain", out var value)
+                ? value.ToString().Trim().TrimEnd('.').ToLowerInvariant() : null;
+            if (domain is { Length: 0 or > 253 })
+                return Results.BadRequest("Enter a valid domain.");
+            return Html(Dashboard.BlockedPage(runtime.State.Logs.Statistics.BlockedActivity(domain), domain), 200);
+        });
         app.MapGet("/dashboard/{page}", (HttpContext context, string page) =>
         {
             if (!Dashboard.HasPage(page))

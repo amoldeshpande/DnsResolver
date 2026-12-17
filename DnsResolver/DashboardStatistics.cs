@@ -9,8 +9,11 @@ internal sealed class DashboardStatistics : IDisposable
     internal sealed record Group(string[] Values, long Queries, long Blocked);
     internal sealed record Breakdown(long Queries, long Blocked, Group[] Groups);
     internal sealed record Activity(long Total, long Blocked, int ActiveClients,
-        (string Label, long Value, long Blocked)[] Hours, Count[] TopClients, Count[] TopDomains,
+        (string Label, long Value, long Blocked)[] Hours, Count[] TopClients, Count[] TopDomains, Count[] TopBlockedDomains,
         Count[] Types, Count[] Sources);
+    internal sealed record BlockedPair(string Client, string Domain, long Count);
+    internal sealed record BlockedClient(string Client, long Total, string Domain, long DomainCount);
+    internal sealed record BlockedDistribution(long Total, Count[] Domains, BlockedClient[] Clients);
 
     private readonly record struct Fact(DateTime HourUtc, string Client, string Domain, ushort Type,
         string Decision, string Source);
@@ -68,6 +71,23 @@ internal sealed class DashboardStatistics : IDisposable
     }
 
     public Activity Last24Hours() => store.Last24Hours();
+
+    public BlockedDistribution BlockedActivity(string? domain)
+    {
+        BlockedPair[] pairs = store.BlockedPairs(domain);
+        Count[] domains = pairs.GroupBy(static pair => pair.Domain, StringComparer.Ordinal)
+            .Select(static group => new Count(group.Key, group.Sum(static pair => pair.Count)))
+            .OrderByDescending(static item => item.Value).ThenBy(static item => item.Name, StringComparer.Ordinal).ToArray();
+        BlockedClient[] clients = pairs.GroupBy(static pair => pair.Client, StringComparer.Ordinal)
+            .Select(static group =>
+            {
+                BlockedPair top = group.OrderByDescending(static pair => pair.Count)
+                    .ThenBy(static pair => pair.Domain, StringComparer.Ordinal).First();
+                return new BlockedClient(group.Key, group.Sum(static pair => pair.Count), top.Domain, top.Count);
+            })
+            .OrderByDescending(static item => item.Total).ThenBy(static item => item.Client, StringComparer.Ordinal).ToArray();
+        return new BlockedDistribution(domains.Sum(static item => item.Value), domains, clients);
+    }
 
     public Breakdown Query(Filter filter) => store.Query(filter);
 
