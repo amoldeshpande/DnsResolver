@@ -91,6 +91,8 @@ internal static class ServiceApp
             builder.Services.ConfigureHttpJsonOptions(options =>
                 options.SerializerOptions.TypeInfoResolverChain.Insert(0, AdminJson.Default));
             var app = builder.Build();
+            string computerHostname = Dns.GetHostName().TrimEnd('.');
+            string computerShortName = computerHostname.Split('.')[0];
             try
             {
                 app.Use(async (context, next) =>
@@ -98,8 +100,13 @@ internal static class ServiceApp
                     context.Response.Headers.CacheControl = "no-store";
                     context.Response.Headers["X-Content-Type-Options"] = "nosniff";
                     context.Response.Headers["X-Frame-Options"] = "DENY";
-                    if (!IPAddress.TryParse(context.Request.Host.Host.Trim('[', ']'), out IPAddress? host) ||
-                        !host.Equals(admin.Address) || (context.Request.Host.Port ?? 80) != admin.Port)
+                    string hostname = context.Request.Host.Host.Trim('[', ']');
+                    bool addressMatches = IPAddress.TryParse(hostname, out IPAddress? host) && host.Equals(admin.Address);
+                    string dnsName = hostname.EndsWith('.') ? hostname[..^1] : hostname;
+                    bool nameMatches = dnsName.Equals(computerHostname, StringComparison.OrdinalIgnoreCase) ||
+                        dnsName.Equals(computerShortName, StringComparison.OrdinalIgnoreCase) ||
+                        runtime.State.Resolver.IsClientDnsHostname(dnsName);
+                    if ((!addressMatches && !nameMatches) || (context.Request.Host.Port ?? 80) != admin.Port)
                     {
                         context.Response.StatusCode = 400;
                         return;

@@ -93,6 +93,9 @@ internal sealed class Resolver
     public void UpdateClientDnsRecords(ClientDnsRecords records) =>
         Volatile.Write(ref configuration, Volatile.Read(ref configuration) with { ClientDnsRecords = records });
 
+    public bool IsClientDnsHostname(string hostname) =>
+        Volatile.Read(ref configuration).ClientDnsRecords.Contains(hostname);
+
     public void SetTraceLogs(ResolverLogs logs) => Volatile.Write(ref traceLogs, logs);
     public int Resolve(Span<byte> query, Span<byte> response, DnsUpstreamSession upstream,
         bool localOnly, bool tcp, RecentQueries? log, IPAddress client)
