@@ -96,6 +96,17 @@ internal sealed class Resolver
     public bool IsClientDnsHostname(string hostname) =>
         Volatile.Read(ref configuration).ClientDnsRecords.Contains(hostname);
 
+    internal DomainFilter CurrentFilter => Volatile.Read(ref configuration).Filter;
+
+    internal bool HasLocalAnswer(string domain, ushort type, ClientIdentity client)
+    {
+        Configuration active = Volatile.Read(ref configuration);
+        return active.ClientDnsRecords.Contains(domain) || (type == 28 && active.DisableIpv6) ||
+            (type == 12 && active.NeverForwardPrivateReverseLookups && PrivateReverseLookup.IsPrivate(domain)) ||
+            active.LocalRewrites?.Match(domain, type) is not null ||
+            active.Filter.Rewrites.Match(domain, type, client) is not null;
+    }
+
     public void SetTraceLogs(ResolverLogs logs) => Volatile.Write(ref traceLogs, logs);
     public int Resolve(Span<byte> query, Span<byte> response, DnsUpstreamSession upstream,
         bool localOnly, bool tcp, RecentQueries? log, IPAddress client)

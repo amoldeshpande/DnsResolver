@@ -718,6 +718,9 @@ internal sealed class ServiceState : IDisposable
         }
     }
 
+    internal DomainFilter PreviewRules(string rules) =>
+        Compile(rules, data.Lists ?? [], data.SafeBrowsingLists ?? [], subscriptionDirectory, Resolver.CurrentFilter.Clients);
+
     private static DomainFilter Compile(string custom, FilterLists.StoredList[] entries,
         FilterLists.StoredList[] safeBrowsing, string subscriptionDirectory, NamedClients clients)
     {

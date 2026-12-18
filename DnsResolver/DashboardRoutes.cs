@@ -68,8 +68,6 @@ internal static class DashboardRoutes
             {
                 "queued" => "Update queued. Reload this page to see the applied result.",
                 "saved" => "Changes saved.",
-                "rule-added" => $"Added {(context.Request.Query["effect"] == "allow" ? "an allow" : "a block")} rule for {context.Request.Query["domain"]} and its subdomains" +
-                    (context.Request.Query["scope"] == "client" ? $" for {context.Request.Query["client"]}." : " for all clients."),
                 _ => null
             };
             string? editor = context.Request.Query.TryGetValue("edit", out var edit) ? edit.ToString() : null;
@@ -115,10 +113,6 @@ internal static class DashboardRoutes
             Dashboard.QueryFilter? queryFilter = page == "queries"
                 ? Dashboard.ReadQueryFilter(context.Request.Query) : null;
             DomainCheck.Request? probe = null;
-            string? ruleDomain = null;
-            string? ruleEffect = null;
-            string? ruleScope = null;
-            string? ruleClientLabel = null;
             try
             {
                 bool queued;
@@ -187,43 +181,7 @@ internal static class DashboardRoutes
                         queued = await runtime.State.ApplyDashboardChange(edit => edit with { CustomRules = rules }, actor);
                         break;
                     case ("queries", "rule"):
-                        ruleDomain = form["domain"].ToString().Trim().TrimEnd('.');
-                        if (!DomainFilter.IsDomain(ruleDomain))
-                            throw new ArgumentException("Select a valid DNS domain from a query.");
-                        ruleEffect = form["effect"].ToString();
-                        if (ruleEffect is not ("allow" or "block"))
-                            throw new ArgumentException("Select whether to block or allow this domain.");
-                        ruleScope = form["scope"].ToString();
-                        if (ruleScope is not ("global" or "client"))
-                            throw new ArgumentException("Select whether this rule applies to all clients or one client.");
-                        string rule = ruleEffect == "allow" ? $"@@||{ruleDomain}^$important" : $"||{ruleDomain}^$important";
-                        if (ruleScope == "client")
-                        {
-                            if (!IPAddress.TryParse(form["client"].ToString(), out IPAddress? clientAddress))
-                                throw new ArgumentException("The selected query has no valid client IP address.");
-                            IPAddress normalizedAddress = clientAddress.IsIPv4MappedToIPv6
-                                ? clientAddress.MapToIPv4() : clientAddress;
-                            ClientRegistration? namedClient = (runtime.State.Settings.Clients ?? []).FirstOrDefault(client =>
-                                client.Name == form["clientName"].ToString() && client.Addresses.Any(address =>
-                                    ClientConstraint.TryReadNetwork(address, out IPNetwork network) && network.Contains(normalizedAddress)));
-                            if (namedClient?.BypassFilterRules == true)
-                                throw new ArgumentException("This client bypasses DNS filtering rules, so a client-specific rule would not affect it.");
-                            string clientSelector = namedClient is null ? normalizedAddress.ToString() :
-                                "'" + namedClient.Name.Replace("\\", "\\\\", StringComparison.Ordinal)
-                                    .Replace("'", "\\'", StringComparison.Ordinal) + "'";
-                            ruleClientLabel = namedClient is null ? normalizedAddress.ToString() :
-                                $"{namedClient.Name} ({normalizedAddress})";
-                            rule += $",client={clientSelector}";
-                        }
-                        queued = await runtime.State.ApplyDashboardChange(edit =>
-                        {
-                            if (FilterLists.Lines(edit.CustomRules).Any(line =>
-                                string.Equals(line.Trim(), rule, StringComparison.OrdinalIgnoreCase)))
-                                throw new ArgumentException("This rule already exists.");
-                            string updatedRules = edit.CustomRules.TrimEnd();
-                            return edit with { CustomRules = updatedRules.Length == 0 ? rule : updatedRules + Environment.NewLine + rule };
-                        }, actor);
-                        break;
+                        return await DomainActions.Handle(runtime.State, form, actor);
                     case ("clients", "save"):
                         queued = await SaveClient(runtime.State, form, actor);
                         break;
@@ -233,8 +191,6 @@ internal static class DashboardRoutes
                     default:
                         return Results.NotFound();
                 }
-                if (queued && ruleDomain is not null)
-                    return Results.Redirect($"/dashboard/queries?status=rule-added&effect={Uri.EscapeDataString(ruleEffect!)}&scope={Uri.EscapeDataString(ruleScope!)}&domain={Uri.EscapeDataString(ruleDomain)}&client={Uri.EscapeDataString(ruleClientLabel ?? "")}");
                 return queued ? Redirect(page, action == "list" ? "queued" : "saved") :
                     Html(Dashboard.Page(page, runtime.State, recent, "An update is already queued. Try again shortly.", true, null, null, null, null, queryFilter, runtime.HostMetrics), 409);
 

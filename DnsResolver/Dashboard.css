@@ -174,6 +174,8 @@ aside nav{display:grid;gap:.25rem}
 #refresh-now{background:#337ab7;border-color:#337ab7;color:#fff;white-space:nowrap}
 .query-domain-action{border:0;padding:0;background:transparent;color:var(--accent);font-weight:650;text-align:left}
 .query-domain-action:hover{text-decoration:underline}
+.query-domain-action,.query-context-menu{overflow-wrap:anywhere}
+.query-context-menu{max-height:calc(100vh - 1rem);overflow:auto}
 .query-context-menu{position:fixed;z-index:1000;display:grid;gap:.2rem;width:max-content;max-width:min(28rem,calc(100vw - 1rem));padding:.35rem;background:var(--card);border:1px solid var(--line);border-radius:6px;box-shadow:0 .25rem 1rem #0003}
 .query-context-menu button{width:100%;text-align:left;border:0;background:transparent;white-space:normal}
 .query-context-menu button:hover,.query-context-menu button:focus-visible{background:#e8f1f8}

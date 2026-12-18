@@ -3,7 +3,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Encodings.Web;
 
-internal static class Dashboard
+internal static partial class Dashboard
 {
     private static readonly (string Path, string Title)[] Pages =
         [("overview", "Overview"), ("queries", "Query log"), ("filtering", "Filtering"), ("clients", "Clients"), ("logs", "Logs"), ("settings", "Settings")];
@@ -87,15 +87,7 @@ internal static class Dashboard
         }
         body.Append("</main></div></div>");
         if (page is "overview" or "queries")
-            body.Append("""
-                <form id="query-context-menu" class="query-context-menu" method="post" action="/dashboard/queries/rule" role="menu" hidden>
-                  <input type="hidden" name="domain"><input type="hidden" name="client"><input type="hidden" name="clientName"><input type="hidden" name="effect">
-                  <button role="menuitem" type="submit" name="scope" value="global" data-rule-scope="global"></button>
-                  <button role="menuitem" type="submit" name="scope" value="client" data-rule-scope="client"></button>
-                  <p class="caption" data-rule-unavailable tabindex="-1" hidden></p>
-                  <p class="caption" data-client-rule-unavailable hidden></p>
-                </form>
-                """);
+            body.Append(DomainMenu);
         if (page is "overview" or "queries")
             body.Append("""
                 <script>
@@ -104,18 +96,9 @@ internal static class Dashboard
                   const refreshButton = document.getElementById('refresh-now');
                   const refreshStatus = document.getElementById('refresh-status');
                   const contextMenu = document.getElementById('query-context-menu');
-                  const domainInput = contextMenu.querySelector('[name="domain"]');
-                  const clientInput = contextMenu.querySelector('[name="client"]');
-                  const clientNameInput = contextMenu.querySelector('[name="clientName"]');
-                  const effectInput = contextMenu.querySelector('[name="effect"]');
-                  const globalButton = contextMenu.querySelector('[data-rule-scope="global"]');
-                  const clientButton = contextMenu.querySelector('[data-rule-scope="client"]');
-                  const unavailable = contextMenu.querySelector('[data-rule-unavailable]');
-                  const clientUnavailable = contextMenu.querySelector('[data-client-rule-unavailable]');
                   const refreshIntervalSeconds = 60;
                   let secondsRemaining = refreshIntervalSeconds;
                   let refreshing = false;
-                  let contextTarget = null;
 
                   function paused() {
                     return document.hidden || activity.contains(document.activeElement) ||
@@ -126,33 +109,6 @@ internal static class Dashboard
                     refreshButton.textContent = paused()
                       ? 'Refresh now (auto-refresh paused while editing)'
                       : `Refresh now (auto-refresh in ${secondsRemaining} seconds)`;
-                  }
-
-                  function showContextMenu(domain, x, y) {
-                    contextTarget = domain;
-                    domainInput.value = domain.dataset.queryDomain;
-                    clientInput.value = domain.dataset.queryClient;
-                    clientNameInput.value = domain.dataset.queryClientName;
-                    const blocked = domain.dataset.queryDecision.startsWith('Blocked');
-                    const effect = blocked ? 'allow' : 'block';
-                    const action = blocked ? 'Allow' : 'Block';
-                    const decision = domain.dataset.queryDecision;
-                    const canFilter = !['Rewritten', 'Named client', 'IPv6 disabled', 'Private reverse lookup', 'Invalid'].includes(decision);
-                    const bypassesRules = domain.dataset.queryClientBypassesRules === 'true';
-                    effectInput.value = effect;
-                    globalButton.textContent = `${action} ${domain.dataset.queryDomain} and its subdomains (global rule)`;
-                    clientButton.textContent = `${action} ${domain.dataset.queryDomain} and its subdomains for ${domain.dataset.queryClientLabel}`;
-                    globalButton.hidden = !canFilter;
-                    clientButton.hidden = !canFilter || bypassesRules;
-                    unavailable.hidden = canFilter;
-                    clientUnavailable.hidden = !canFilter || !bypassesRules;
-                    unavailable.textContent = `This query was ${decision.toLowerCase()}; filtering rules cannot change that answer.`;
-                    clientUnavailable.textContent = 'This named client bypasses DNS filtering rules, so a client-specific rule would not affect it.';
-                    contextMenu.hidden = false;
-                    const bounds = contextMenu.getBoundingClientRect();
-                    contextMenu.style.left = `${Math.max(8, Math.min(x, innerWidth - bounds.width - 8))}px`;
-                    contextMenu.style.top = `${Math.max(8, Math.min(y, innerHeight - bounds.height - 8))}px`;
-                    (canFilter ? globalButton : unavailable).focus();
                   }
 
                   async function refresh(force) {
@@ -195,25 +151,6 @@ internal static class Dashboard
                     updateButton();
                   }, 1000);
 
-                  activity.addEventListener('contextmenu', event => {
-                    const domain = event.target.closest('[data-query-domain]');
-                    if (!domain) return;
-                    event.preventDefault();
-                    showContextMenu(domain, event.clientX, event.clientY);
-                  });
-                  activity.addEventListener('click', event => {
-                    const domain = event.target.closest('[data-query-domain]');
-                    if (domain) showContextMenu(domain, event.clientX, event.clientY);
-                  });
-
-                  document.addEventListener('pointerdown', event => {
-                    if (!contextMenu.contains(event.target)) contextMenu.hidden = true;
-                  });
-                  document.addEventListener('keydown', event => {
-                    if (event.key !== 'Escape' || contextMenu.hidden) return;
-                    contextMenu.hidden = true;
-                    contextTarget?.focus();
-                  });
                 })();
                 </script>
                 """);
@@ -242,7 +179,7 @@ internal static class Dashboard
               <div class="metric"><dt>Blocked</dt><dd><a href="#blocked-domains">{activity.Blocked:N0}</a><small class="metric-detail">{(activity.Queries == 0 ? 0 : (double)activity.Blocked / activity.Queries):P1}</small></dd></div>
               <div class="metric"><dt>Time range</dt><dd>{fromUtc.ToLocalTime():MMM d, HH:mm} to {throughUtc.ToLocalTime():MMM d, HH:mm}</dd></div>
             </dl>
-            <div id="blocked-domains">{RankedPanel("Most blocked domains", blockedDomains, "client-blocked-domains")}</div>
+            <div id="blocked-domains">{RankedPanel("Most blocked domains", blockedDomains, "client-blocked-domains", client)}</div>
             <section class="panel"><div class="section-head"><h2>Domains queried</h2><a href="/dashboard/overview">Back to overview</a></div>
             <div class="scroll"><table><thead><tr><th scope="col">Domain</th><th scope="col">Queries</th><th scope="col">Blocked</th><th scope="col">Blocked share</th></tr></thead><tbody>
             """);
@@ -250,12 +187,12 @@ internal static class Dashboard
         {
             string domain = group.Values[0];
             double blockedShare = group.Queries == 0 ? 0 : (double)group.Blocked / group.Queries;
-            body.Append($"""<tr><td class="mono">{Escape(domain)}</td><td>{group.Queries:N0}</td><td>{group.Blocked:N0}</td><td>{blockedShare:P1}</td></tr>""");
+            body.Append($"""<tr><td class="mono">{DomainButton(domain, client, 1, group.Blocked > 0)}</td><td>{group.Queries:N0}</td><td>{group.Blocked:N0}</td><td>{blockedShare:P1}</td></tr>""");
         }
         if (activity.Groups.Length == 0)
             body.Append("<tr><td colspan=\"4\">No queries were recorded for this client in this period.</td></tr>");
         body.Append("</tbody></table></div></section></main></div></div>");
-        return Document("Client activity", body.ToString());
+        return Document("Client activity", body.ToString() + DomainMenu);
     }
 
     public static string BlockedPage(DashboardStatistics.BlockedDistribution activity, string? domain, string? source)
@@ -273,7 +210,7 @@ internal static class Dashboard
             </nav></aside><div class="content"><header class="top"><strong>DNS administration</strong>
             <form method="post" action="/dashboard/sign-out"><button>Sign out</button></form>
             </header><main><div class="page-heading"><h1>{(domain is null ? "Blocked queries" : "Blocked domain")}</h1></div>
-            <p class="page-description">{(domain is null ? "Domains and clients with blocked DNS requests" : $"Clients blocked from reaching {Escape(domain)}")} in the last 24 hours. Counts are saved every 30 seconds.</p>
+            <p class="page-description">{(domain is null ? "Domains and clients with blocked DNS requests" : $"Clients blocked from reaching {DomainButton(domain, null, 1, true)}")} in the last 24 hours. Counts are saved every 30 seconds.</p>
             <dl class="metrics"><div class="metric"><dt>Blocked queries</dt><dd>{activity.Total:N0}</dd></div></dl>
             <p><a href="{back}">Back to {(domain is null && source is null ? "overview" : "blocked queries")}</a></p>
             """);
@@ -302,7 +239,7 @@ internal static class Dashboard
             foreach (DashboardStatistics.Count item in activity.Domains)
             {
                 double share = activity.Total == 0 ? 0 : (double)item.Value / activity.Total;
-                body.Append($"""<tr><td class="mono"><a href="{domainLink}{Escape(Uri.EscapeDataString(item.Name))}">{Escape(item.Name)}</a></td><td>{item.Value:N0}</td><td>{share:P1}</td></tr>""");
+                body.Append($"""<tr><td class="mono">{DomainButton(item.Name, null, 1, true)} <a href="{domainLink}{Escape(Uri.EscapeDataString(item.Name))}">Clients</a></td><td>{item.Value:N0}</td><td>{share:P1}</td></tr>""");
             }
             if (activity.Domains.Length == 0)
                 body.Append("<tr><td colspan=\"3\">No blocked queries in this period.</td></tr>");
@@ -312,21 +249,21 @@ internal static class Dashboard
         if (domain is null)
             body.Append("<th>Most blocked domain</th><th>Blocked for domain</th>");
         else
-            body.Append("<th>Share</th>");
+            body.Append("<th>Share</th><th>Domain actions</th>");
         body.Append("</tr></thead><tbody>");
         foreach (DashboardStatistics.BlockedClient client in activity.Clients)
         {
             body.Append($"""<tr><td class="mono"><a href="/dashboard/client-activity?client={Escape(Uri.EscapeDataString(client.Client))}">{Escape(client.Client)}</a></td><td>{client.Total:N0}</td>""");
             if (domain is null)
-                body.Append($"""<td class="mono"><a href="{domainLink}{Escape(Uri.EscapeDataString(client.Domain))}">{Escape(client.Domain)}</a></td><td>{client.DomainCount:N0}</td>""");
+                body.Append($"""<td class="mono">{DomainButton(client.Domain, client.Client, 1, true)} <a href="{domainLink}{Escape(Uri.EscapeDataString(client.Domain))}">Clients</a></td><td>{client.DomainCount:N0}</td>""");
             else
-                body.Append($"<td>{(activity.Total == 0 ? 0 : (double)client.Total / activity.Total):P1}</td>");
+                body.Append($"<td>{(activity.Total == 0 ? 0 : (double)client.Total / activity.Total):P1}</td><td>{DomainButton(domain, client.Client, 1, true)}</td>");
             body.Append("</tr>");
         }
         if (activity.Clients.Length == 0)
             body.Append($"<tr><td colspan=\"{(domain is null ? 4 : 3)}\">No blocked queries in this period.</td></tr>");
         body.Append("</tbody></table></div></section></main></div></div>");
-        return Document("Blocked queries", body.ToString());
+        return Document("Blocked queries", body.ToString() + DomainMenu);
     }
 
     private static string Document(string title, string body) => $"""
@@ -373,7 +310,7 @@ internal static class Dashboard
             $"<br>Returned address(es): {Escape(string.Join(", ", result.AddressAnswers))}";
         return $"""
             <div class="details-box section-note"><strong>{Escape(result.Query.Decision)} &middot; {code}
-            &middot; {result.Answers} answer(s)</strong><br>Queried name: {Escape(result.Query.Domain)}
+            &middot; {result.Answers} answer(s)</strong><br>Queried name: {QueryButton(result.Query)}
             <br>Requested by: {Escape(Client(result.Query))}
             {Reason(result.Query.Reason)}{addresses}</div>
             """;
@@ -441,8 +378,7 @@ internal static class Dashboard
             string source = query.DashboardCheck ? """ <span class="tag">Dashboard check</span>""" : "";
             string type = page == "queries" ? $"<td>{Escape(TypeName(query.Type))}</td>" : "";
             string answerSource = page == "queries" ? $"<td>{Escape(SourceLabel(query))}</td>" : "";
-            bool clientBypassesRules = (state.Settings.Clients ?? []).FirstOrDefault(client => client.Name == query.ClientName)?.BypassFilterRules == true;
-            body.Append($"""<tr class="{(IsBlocked(query) ? "blocked-row" : "allowed-row")}"><td>{Time(query.Time)}</td>{type}<td><button type="button" class="query-domain-action mono" data-query-domain="{Escape(query.Domain)}" data-query-client="{Escape(query.Client)}" data-query-client-name="{Escape(query.ClientName ?? "")}" data-query-client-label="{Escape(Client(query))}" data-query-client-bypasses-rules="{clientBypassesRules.ToString().ToLowerInvariant()}" data-query-decision="{Escape(query.Decision)}" title="Right-click or select for domain actions">{Escape(query.Domain)}</button>{source}</td><td>{Escape(Client(query))}</td><td class="details-cell">{decision}</td>{answerSource}</tr>""");
+            body.Append($"""<tr class="{(IsBlocked(query) ? "blocked-row" : "allowed-row")}"><td>{Time(query.Time)}</td>{type}<td>{QueryButton(query)}{source}</td><td>{Escape(Client(query))}</td><td class="details-cell">{decision}</td>{answerSource}</tr>""");
         }
         if (entries.Length == 0)
             body.Append($"""<tr><td colspan="{(page == "queries" ? 6 : 4)}" class="muted">No queries recorded yet.</td></tr>""");
@@ -665,7 +601,10 @@ internal static class Dashboard
         return safe ? safeBrowsing + label : label;
     }
 
-    internal static string RankedPanel(string title, DashboardStatistics.Count[] counts, string kind)
+    internal static string RankedPanel(string title, DashboardStatistics.Count[] counts, string kind) =>
+        RankedPanel(title, counts, kind, null);
+
+    private static string RankedPanel(string title, DashboardStatistics.Count[] counts, string kind, string? client)
     {
         long max = Math.Max(1, counts.Select(static item => item.Value).DefaultIfEmpty().Max());
         var rows = new StringBuilder();
@@ -675,8 +614,10 @@ internal static class Dashboard
             string label = kind == "clients"
                 ? $"""<a class="mono" href="/dashboard/client-activity?client={Escape(Uri.EscapeDataString(item.Name))}" aria-label="View domains queried by {Escape(item.Name)}">{Escape(item.Name)}</a>"""
                 : kind == "blocked-domains"
-                    ? $"""<a class="mono" href="/dashboard/blocked?domain={Escape(Uri.EscapeDataString(item.Name))}">{Escape(item.Name)}</a>"""
-                    : $"""<span class="mono">{Escape(item.Name)}</span>""";
+                    ? $"""<span>{DomainButton(item.Name, null, 1, true)} <a href="/dashboard/blocked?domain={Escape(Uri.EscapeDataString(item.Name))}">Clients</a></span>"""
+                    : kind is "domains" or "client-blocked-domains"
+                        ? DomainButton(item.Name, client, 1, client is not null)
+                        : $"""<span class="mono">{Escape(item.Name)}</span>""";
             rows.Append($"""<li>{label}<strong>{item.Value:N0}</strong><i style="--share:{share}%"></i></li>""");
         }
         if (counts.Length == 0)

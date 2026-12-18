@@ -60,6 +60,8 @@ internal sealed class NamedClients
         ranges = prefixes.OrderByDescending(static entry => entry.Key.PrefixLength).ToArray();
     }
 
+    public ClientIdentity Global => new(IPAddress.None, null, 0, globalServices, false, globalSafeSearch);
+
     public ClientIdentity Identify(IPAddress address)
     {
         if (exact.Count == 0 && ranges.Length == 0)
